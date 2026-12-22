@@ -1,0 +1,54 @@
+# Replace the example addresses and size the host allocations before launching.
+# Local layerwise KV cache
+chunk_size: 1024
+local_cpu: true
+max_local_cpu_size: 128  # GiB per TP8 instance (shared across ranks)
+use_layerwise: true
+enable_sparse_attention: true
+save_unfull_chunk: true
+save_decode_cache: false
+save_full_chunk_in_decode: false
+dsa_two_groups: true
+py_enable_gc: false
+enable_npu_content_diagnostics: false
+internal_api_server_enabled: false
+
+# Shared CPU cache and lookup
+enable_shared_cpu_cache: true
+shared_cpu_cache_strict: true
+shared_cpu_cache_numa_policy: interleave
+shared_cpu_cache_passive_writable: true
+lookup_timeout_ms: 30000
+experimental_sampled_layerwise_lookup: false
+pin_timeout_sec: 2700
+store_async: true
+store_async_max_queue_size: 2
+
+# P/D handoff and Mooncake
+enable_remote_lmcache_store: true
+remote_url: "mooncakestore://192.0.2.10:58888/"
+dsa_group1_load_mode: persistent_direct_hbm
+remote_fill_max_bytes_per_request: 103079215104
+remote_fill_max_reserved_bytes: 103079215104
+pd_role: sender
+remote_fill_max_inflight_bytes: 8589934592
+remote_fill_max_inflight_windows_per_request: 2
+remote_fill_direct_worker_count: 4
+remote_fill_max_native_operations: 2
+
+extra_config:
+  use_exists_async: true
+  save_chunk_meta: false
+  local_hostname: "192.0.2.10"
+  metadata_server: "P2PHANDSHAKE"
+  protocol: "ascend"
+  global_segment_size: 64000000000  # bytes in the Mooncake segment
+  master_server_address: "192.0.2.10:58888"
+  local_buffer_size: 0
+  mooncake_prefer_local_alloc: true
+  use_ascend_direct: true
+  save_only_first_rank: true
+  transfer_timeout: 120
+  mooncake_page_first_multi_buffer: true
+  mooncake_layer_merged_page_objects: true
+  mooncake_dsa_raw_token_dims: {0: 576, 1: 128}

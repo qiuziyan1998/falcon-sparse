@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the Falcon Sparse project
+"""Validate the Ascend launch environment before loading model weights."""
+
+import argparse
+import json
+import os
+import platform
+import sys
+from importlib.metadata import version
+from pathlib import Path
+from types import SimpleNamespace
+
+from packaging.version import Version
+
+from falcon_sparse.config import BLOCK
+
+
+def check_config(role, path):
+    from lmcache.inference_profile import validate_config
+    from lmcache.v1.config import LMCacheEngineConfig
+    from lmcache.v1.sparse_layout import SparseLayout
+
+    cfg = LMCacheEngineConfig.from_file(str(path))
+    validate_config(cfg)
+    p = role == "prefill"
+    dcp = 1 if p or role == "dcp1" else 8
+    layout = SparseLayout(
+        ("main",),
+        ("index",),
+        (True,),
+        dcp,
+        role == "decode",
+        banks=4 if p else 0,
+        prefill_bundle=(2, 1) if p else None,
+    )
+    layout.validate(
+        cfg,
+        SimpleNamespace(
+            cache_config=SimpleNamespace(block_size=BLOCK),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
+        ),
+    )
+    if any(
+        "192.0.2." in str(v)
+        for v in (
+            cfg.remote_url,
+            cfg.extra_config.get("master_server_address"),
+            cfg.extra_config.get("local_hostname"),
+        )
+    ):
+        raise ValueError("Replace the example Mooncake addresses with reachable private addresses")
+    if cfg.chunk_size != 1024:
+        raise ValueError("The example verification workload expects chunk_size=1024")
+    return cfg
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("role", choices=["prefill", "decode", "replicated", "dcp1"])
+    parser.add_argument("--config", type=Path, default=os.getenv("LMCACHE_CONFIG_FILE"))
+    args = parser.parse_args()
+    name = "prefill" if args.role == "prefill" else "decode"
+    path = args.config or Path(__file__).resolve().parents[1] / "examples" / f"{name}.yaml"
+    if sys.version_info[:2] != (3, 12) or platform.machine() != "aarch64":
+        raise RuntimeError("The paired v0.34 environment uses Python 3.12 on aarch64")
+    packages = {}
+    for dist, expected in (("vllm", "0.34.0"), ("torch", "2.13.0"), ("torch-npu", "2.13.0.post1")):
+        actual = packages[dist] = version(dist)
+        if Version(actual).public != expected:
+            raise RuntimeError(f"Expected {dist} {expected}, installed {actual}")
+    for dist in ("vllm-ascend", "falcon-sparse", "triton-ascend", "transformers"):
+        packages[dist] = version(dist)
+    import torch
+    import torch_npu
+    import vllm
+    import vllm_ascend
+    from lmcache import c_ops
+    from lmcache.inference_profile import validate_device_name
+    from lmcache.integration.vllm import sparse_session
+    from mooncake.store import MooncakeDistributedStore, ReplicateConfig
+    from vllm.config import KVTransferConfig
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+    from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+    from vllm_ascend.sfa_provider import get_sfa_provider
+    from vllm_ascend.utils import enable_custom_op
+
+    from falcon_sparse.integration.vllm import connector
+
+    if not (
+        hasattr(KVCacheManager, "_create_coordinator")
+        and hasattr(Scheduler, "_create_kv_cache_manager")
+        and hasattr(CudaGraphManager, "register_full_graph_variants")
+        and hasattr(AscendSFAImpl, "gather_before_kv_on_reuse")
+    ):
+        raise RuntimeError("The active vLLM/Ascend checkout lacks Falcon integration hooks")
+    transfer = KVTransferConfig(
+        kv_connector="FalconPrefillConnector" if name == "prefill" else "FalconDecodeConnector",
+        kv_connector_module_path=connector.__name__,
+        kv_role="kv_producer" if name == "prefill" else "kv_consumer",
+        kv_load_failure_policy="fail",
+    )
+    provider = get_sfa_provider(SimpleNamespace(kv_transfer_config=transfer))
+    if provider is None or not provider.cache_builder.startswith("falcon_sparse."):
+        raise RuntimeError("Ascend did not resolve the external KV connector's SFA provider")
+    if not all(
+        callable(cls)
+        for cls in (sparse_session.SparseSession, MooncakeDistributedStore, ReplicateConfig)
+    ):
+        raise RuntimeError("Incomplete Falcon-KV or Mooncake installation")
+    cfg = check_config(args.role, path)
+    if torch.npu.device_count() < 8:
+        raise RuntimeError("The example launcher requires eight visible NPUs per host")
+    soc = torch.npu.get_device_name(0)
+    validate_device_name(soc)
+    if not enable_custom_op():
+        raise RuntimeError("vLLM-Ascend custom operators are unavailable")
+    if not all(
+        callable(op)
+        for op in (
+            torch_npu.npu_quant_lightning_indexer,
+            torch.ops._C_ascend.npu_sparse_flash_attention,
+            c_ops.get_device_ptr,
+            c_ops.sparse_graph_kv_transfer,
+        )
+    ):
+        raise RuntimeError("Missing indexer, sparse attention or transfer operators")
+    if name == "decode":
+        from falcon_sparse.backends.ascend.resident import load_kernels
+
+        load_kernels()
+    available = os.statvfs("/dev/shm")
+    free = available.f_bavail * available.f_frsize
+    requested = int(cfg.max_local_cpu_size * (1 << 30))
+    if free < requested:
+        raise RuntimeError(f"Free /dev/shm {free} bytes is below the requested {requested} bytes")
+    print(
+        json.dumps(
+            dict(
+                status="passed",
+                role=args.role,
+                device=soc,
+                packages=packages,
+                shm_free_bytes=free,
+                slab_bytes=requested,
+                config=str(path.resolve()),
+                modules={
+                    m.__name__: str(Path(m.__file__).resolve())
+                    for m in (
+                        vllm,
+                        vllm_ascend,
+                        sparse_session,
+                        connector,
+                        torch_npu,
+                        c_ops,
+                        vllm_ascend.vllm_ascend_C,
+                    )
+                },
+                planner_libraries=sorted(
+                    str(Path(lib).resolve())
+                    for lib in torch.ops.loaded_libraries
+                    if "libfalcon_sparse" in str(lib)
+                ),
+            ),
+            indent=2,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

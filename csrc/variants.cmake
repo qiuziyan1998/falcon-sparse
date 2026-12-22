@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# Keep owner arguments out of the two ordinary ABI variants.
+set(template "${CMAKE_CURRENT_LIST_DIR}/kernels/resident.cpp.in")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${template}")
+file(READ "${template}" kernel)
+configure_file("${CMAKE_CURRENT_LIST_DIR}/kernels/resident_owner_rows.h"
+               "${CMAKE_CURRENT_BINARY_DIR}/resident_owner_rows.h" COPYONLY)
+foreach(mode membership dcp dcp_owner dcp_free dcp_owner_free)
+    set(source "${kernel}")
+    if(mode MATCHES "^dcp")
+        string(PREPEND source "#define RESIDENT_DCP_SHARDING 1\n")
+    endif()
+    if(mode MATCHES "_free$")
+        string(PREPEND source "#define RESIDENT_FREE_SLOT_FIRST 1\n")
+    endif()
+    if(mode MATCHES "^dcp_owner")
+        string(PREPEND source "#define RESIDENT_OWNER_TOPK 1\n")
+    endif()
+    foreach(entry sharded_union sorted_finalize sorted_membership_update)
+        string(REPLACE "dsa_resident_${entry}_kernel" "falcon_${mode}_${entry}_kernel" source "${source}")
+    endforeach()
+    string(REPLACE "namespace falcon_sparse {" "namespace falcon_sparse { namespace resident_${mode} {"
+           source "${source}")
+    set(path "${CMAKE_CURRENT_BINARY_DIR}/falcon_${mode}.cpp")
+    file(WRITE "${path}" "${source}\n} // namespace falcon_sparse\n")
+    list(APPEND resident_sources "${path}")
+endforeach()

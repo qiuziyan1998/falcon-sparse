@@ -175,5 +175,7 @@ def test_install_check_checks_physical_role_and_addresses(monkeypatch, tmp_path,
     config = check_install.check_config(role, trial)
     assert config.chunk_size == 1024
     assert config.max_local_cpu_size == 128
+    for tp_size in (2, 4):
+        assert check_install.check_config(role, trial, tp_size).chunk_size == 1024
     with pytest.raises(ValueError, match="layerwise two-group"):
         check_install.check_config("decode" if role == "prefill" else "prefill", trial)

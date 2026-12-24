@@ -1,6 +1,6 @@
 # Falcon Sparse for vLLM 0.34
 
-This is an experimental source port for Ascend910B3. The installation uses
+This is an experimental source port for Ascend910B2 and Ascend910B3. The installation uses
 vLLM Model Runner V2, the Ascend SFA attention backend, and Falcon-KV. Select
 Falcon by the external KV connector in [examples/serve.sh](examples/serve.sh).
 Installing this package creates no global hooks. A launch without a Falcon
@@ -11,10 +11,10 @@ test coverage and the remaining device checks. The default 20K launcher is
 a smoke test. Use the [long-context comparison](#4-compare-streaming-performance)
 to exercise sparse H2D on DCP8.
 
-**Verification status.** The host tests exercise real Python engine interfaces,
-a scripted storage boundary and CPU address and attention oracles. Native
-compilation, replay correctness, data transfer between hosts and throughput
-require the tests below on Ascend. No device measurements are claimed.
+**Verification status.** Host tests exercise the Python engine interfaces,
+a scripted storage boundary and CPU address and attention oracles. The native
+chain has also run on four Ascend910B2 devices. Qualify the service with the
+intended weights, topology and traffic before drawing performance conclusions.
 
 ## What to install
 
@@ -76,7 +76,9 @@ three base repositories. Source CANN's `set_env.sh` first. The commands assume
 that the dependencies, build tools including CMake, Ninja, pybind11 and
 setuptools, and pinned submodule materials are available in the test environment.
 They avoid replacing the installed torch ABI. Python 3.11 selects Falcon-KV's
-older Falcon-Infer build profile.
+older Falcon-Infer build profile. For a 910B2 build, use Python 3.12 and
+CANN 9.3, set `SOC_VERSION=ascend910b2` and pass `Ascend910B2` to
+`tools/build_kernels.sh`. Rebuild the native components when switching SoCs.
 
 ```bash
 set -euo pipefail
@@ -128,6 +130,21 @@ with 128 GiB shared CPU cache per host and a separate 64,000,000,000-byte
 Mooncake segment. Check container RAM, free `/dev/shm`, locked-memory limits
 and remaining OS memory. Adjust the YAMLs for the actual machine.
 
+For a single-host P/D smoke test on 910B2 with CANN 9.3, use disjoint
+device groups, set `HCCL_INTRA_ROCE_ENABLE=1` on both roles and check that
+the selected cards have RoCE addresses. The tested setup also used
+`PYTORCH_NPU_ALLOC_CONF=expandable_segments:False`. The process-mode decoder
+gives HIXL a second virtual address for the existing CPU slab. This lets HIXL
+register the same physical pages that the decoder already mapped for H2D.
+The sender also uses separate mappings on this stack when Ascend remote
+storage and intra-host RoCE are enabled. Rebuild Falcon-KV after changing
+the registration code or the native kernel build flags.
+Set D's `remote_fill_control_host` and `remote_fill_control_advertise_host`
+to a reachable private address if Mooncake uses loopback. The advertised
+control address must be routable. If Docker blocks `get_mempolicy`, use
+`shared_cpu_cache_numa_policy: first_touch` for a functional test. Measure
+production NUMA placement separately.
+
 ```bash
 cd "$F"
 uv run --no-project --python "$PYTHON" python tools/check_install.py decode
@@ -146,7 +163,11 @@ engine and storage packages.
 
 ### 2. Exercise the native attention chain without model weights
 
-Use idle cards. Run this before serving. The static IPv4 rendezvous avoids a
+Use idle cards. Run this before serving. With a smaller group, pass
+`--tp-size 2` or `--tp-size 4` to the installation check and use that many
+local ranks in the probe. If Docker already limits the visible cards, check
+their local numbering before setting `ASCEND_RT_VISIBLE_DEVICES`.
+The static IPv4 rendezvous avoids a
 dependency on the container's hostname. Keep a single test process group on
 the selected devices.
 
@@ -177,7 +198,11 @@ The default multicard test runs the replicated and request-owned layouts on
 identical seeded data. Each rank validates selected IDs, the remapped live and
 scratch bytes in both planes, outputs against BF16 history with FP32 reference
 attention, a changed request order, stationary replay misses and lease
-retirement. The run fails on a mismatch. Inspect rank zero's
+retirement. By default a different Top-K order also fails the comparison.
+For a separate membership check, `--allow-reordered-topk` accepts a permutation
+only when each row has the same IDs and every layer output matches exactly.
+`topk_order_differences` counts the changed positions across verification replays.
+Inspect rank zero's
 `slowest_rank_us_per_group` for the four-layer chain. It includes C8 selection,
 DCP communication, planning, H2D and attention. It excludes projections, MoE,
 sampling, host metadata staging and service transport. Timing is a measurement
@@ -194,6 +219,20 @@ admission.
 
 Run the ordinary resident service first on an idle host. Keep the model path,
 weights, tokenizer, seed and generation length identical in all runs.
+
+Check the effective indexer layout on P and D. On 910B2, requesting
+`indexer_kv_dtype=int8` with only `W8A8_DYNAMIC` projection descriptors can
+leave the cache in BF16. For a checkpoint intended for dynamic C8, check its
+per-layer `indexer.quant_type` entries and confirm the expected `c8_layers`
+in the LMCache startup metadata. Match the Mooncake payload signatures
+across roles. Local NPU slot factors can differ between P and D.
+
+Test both a fully resident restore and a compact restore with real weights.
+With TP8/DCP8, Top-2048, one draft and 128-token pages, try 16K and 60K
+prompts with a 128-token output limit and a 65,536-token context. The
+compact replay probe above bypasses the resident BF16 transfer dispatcher.
+Falcon-KV's `tests/standalone/test_dcp_bf16_restore.py` checks that dispatcher
+on one idle NPU, including both latent and RoPE pages.
 
 ```bash
 MODEL=/workspace/models/GLM-5.3-w4a8c8

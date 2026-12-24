@@ -812,16 +812,16 @@ TORCH_LIBRARY(falcon_sparse, ops) {
              resident_union_args + ") -> Tensor(c!)").c_str());
     ops.impl(
         "npu_dsa_resident_membership_union_",
-        torch::kPrivateUse1,
+        c10::kPrivateUse1,
         &falcon_sparse::npu_dsa_resident_sharded_union_<true>);
     ops.def(("npu_dsa_resident_dcp_union_(Tensor(i!) topk_indices, " +
              resident_union_args + ", int dcp_size, int dcp_rank) -> Tensor(c!)").c_str());
-    ops.impl("npu_dsa_resident_dcp_union_", torch::kPrivateUse1,
+    ops.impl("npu_dsa_resident_dcp_union_", c10::kPrivateUse1,
         &falcon_sparse::resident_sharded_union_common_<true, true>);
     ops.def(("npu_dsa_resident_dcp_owner_union_(Tensor(i!) topk_indices, " + resident_union_args +
              ", int dcp_size, int dcp_rank, Tensor gathered, Tensor inverse, Tensor? lanes, Tensor? positions,"
              " Tensor(j!)? published, int actual_rows, bool reject) -> Tensor(c!)").c_str());
-    ops.impl("npu_dsa_resident_dcp_owner_union_", torch::kPrivateUse1,
+    ops.impl("npu_dsa_resident_dcp_owner_union_", c10::kPrivateUse1,
         &falcon_sparse::resident_sharded_union_common_<true, true, const at::Tensor&, const at::Tensor&,
             falcon_sparse::OwnerTensor, falcon_sparse::OwnerTensor, falcon_sparse::OwnerTensor, int64_t, bool>);
     const std::string resident_plan_args =
@@ -840,26 +840,26 @@ TORCH_LIBRARY(falcon_sparse, ops) {
     ops.def(("npu_dsa_resident_membership_plan_" + resident_plan_args + ") -> Tensor(h!)").c_str());
     ops.impl(
         "npu_dsa_resident_membership_plan_",
-        torch::kPrivateUse1,
+        c10::kPrivateUse1,
         &falcon_sparse::npu_dsa_resident_sorted_plan_<true>);
     ops.def(("npu_dsa_resident_dcp_plan_" + resident_plan_args +
              ", bool fused_remap, Tensor live_origins, Tensor(k!) selected_counts,"
              " int dcp_size, int dcp_rank) -> Tensor(h!)").c_str());
-    ops.impl("npu_dsa_resident_dcp_plan_", torch::kPrivateUse1,
+    ops.impl("npu_dsa_resident_dcp_plan_", c10::kPrivateUse1,
         &falcon_sparse::resident_sorted_plan_common_<true, true>);
     ops.def(("npu_dsa_resident_dcp_owner_plan_" + resident_plan_args +
              ", bool fused_remap, Tensor live_origins, Tensor(k!) selected_counts, int dcp_size, int dcp_rank,"
              " Tensor gathered) -> Tensor(h!)").c_str());
-    ops.impl("npu_dsa_resident_dcp_owner_plan_", torch::kPrivateUse1,
+    ops.impl("npu_dsa_resident_dcp_owner_plan_", c10::kPrivateUse1,
         &falcon_sparse::resident_sorted_plan_common_<true, true, false, const at::Tensor&>);
     ops.def(("npu_dsa_resident_dcp_free_plan_" + resident_plan_args +
              ", bool fused_remap, Tensor live_origins, Tensor(k!) selected_counts,"
              " int dcp_size, int dcp_rank) -> Tensor(h!)").c_str());
-    ops.impl("npu_dsa_resident_dcp_free_plan_", torch::kPrivateUse1,
+    ops.impl("npu_dsa_resident_dcp_free_plan_", c10::kPrivateUse1,
         &falcon_sparse::resident_sorted_plan_common_<true, true, true>);
     ops.def(("npu_dsa_resident_dcp_owner_free_plan_" + resident_plan_args +
              ", bool fused_remap, Tensor live_origins, Tensor(k!) selected_counts, int dcp_size, int dcp_rank,"
              " Tensor gathered) -> Tensor(h!)").c_str());
-    ops.impl("npu_dsa_resident_dcp_owner_free_plan_", torch::kPrivateUse1,
+    ops.impl("npu_dsa_resident_dcp_owner_free_plan_", c10::kPrivateUse1,
         &falcon_sparse::resident_sorted_plan_common_<true, true, true, const at::Tensor&>);
 }

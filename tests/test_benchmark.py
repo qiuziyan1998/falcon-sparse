@@ -17,6 +17,22 @@ def bench(monkeypatch):
     return verify_npu
 
 
+def test_cross_layout_comparison_only_permits_equivalent_row_permutations(bench):
+    ids = torch.tensor([[1, 3], [4, 2]], dtype=torch.int32)
+    outputs = [torch.ones(2, 3), torch.zeros(2, 3)]
+    baseline = [(ids, outputs)]
+    swapped = [(ids.flip(1), outputs)]
+    assert bench.compare_layouts(baseline, baseline) == 0
+    with pytest.raises(AssertionError, match="order differs"):
+        bench.compare_layouts(swapped, baseline)
+    assert bench.compare_layouts(swapped, baseline, allow_reordered=True) == 4
+    for wrong in (ids.flip(0), ids + 1, ids[:, :1].expand_as(ids)):
+        with pytest.raises(AssertionError):
+            bench.compare_layouts([(wrong, outputs)], baseline, allow_reordered=True)
+    with pytest.raises(AssertionError):
+        bench.compare_layouts([(ids, outputs[::-1])], baseline, allow_reordered=True)
+
+
 @pytest.mark.engine
 def test_source_is_sealed_with_tail_extent(bench, monkeypatch):
     from lmcache import c_ops

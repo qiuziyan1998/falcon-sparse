@@ -16,7 +16,7 @@ from packaging.version import Version
 from falcon_sparse.config import BLOCK
 
 
-def check_config(role, path):
+def check_config(role, path, tp_size=8):
     from lmcache.inference_profile import validate_config
     from lmcache.v1.config import LMCacheEngineConfig
     from lmcache.v1.sparse_layout import SparseLayout
@@ -24,7 +24,7 @@ def check_config(role, path):
     cfg = LMCacheEngineConfig.from_file(str(path))
     validate_config(cfg)
     p = role == "prefill"
-    dcp = 1 if p or role == "dcp1" else 8
+    dcp = 1 if p or role == "dcp1" else tp_size
     layout = SparseLayout(
         ("main",),
         ("index",),
@@ -58,6 +58,7 @@ def check_config(role, path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("role", choices=["prefill", "decode", "replicated", "dcp1"])
+    parser.add_argument("--tp-size", type=int, choices=(2, 4, 8), default=8)
     parser.add_argument("--config", type=Path, default=os.getenv("LMCACHE_CONFIG_FILE"))
     args = parser.parse_args()
     name = "prefill" if args.role == "prefill" else "decode"
@@ -85,7 +86,7 @@ def main():
     from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
     from vllm_ascend.sfa_provider import get_sfa_provider
-    from vllm_ascend.utils import enable_custom_op
+    from vllm_ascend.utils import bootstrap_custom_op_env, enable_custom_op
 
     from falcon_sparse.integration.vllm import connector
 
@@ -110,9 +111,10 @@ def main():
         for cls in (sparse_session.SparseSession, MooncakeDistributedStore, ReplicateConfig)
     ):
         raise RuntimeError("Incomplete Falcon-KV or Mooncake installation")
-    cfg = check_config(args.role, path)
-    if torch.npu.device_count() < 8:
-        raise RuntimeError("The example launcher requires eight visible NPUs per host")
+    cfg = check_config(args.role, path, args.tp_size)
+    bootstrap_custom_op_env()
+    if torch.npu.device_count() < args.tp_size:
+        raise RuntimeError(f"TP{args.tp_size} requires at least {args.tp_size} visible NPUs")
     soc = torch.npu.get_device_name(0)
     validate_device_name(soc)
     if not enable_custom_op():
@@ -141,6 +143,7 @@ def main():
             dict(
                 status="passed",
                 role=args.role,
+                tp_size=args.tp_size,
                 device=soc,
                 packages=packages,
                 shm_free_bytes=free,

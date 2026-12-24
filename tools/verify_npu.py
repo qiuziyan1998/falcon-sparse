@@ -414,8 +414,12 @@ def run_case(args, world, rank, layout, device):
                 graph.replay()
             else:
                 output = case.forward()
-            patterns.append(case.verify(output))
-        assert torch.equal(patterns[0], patterns[-1]) and not torch.equal(patterns[0], patterns[1])
+            # Take independent snapshots before a replay overwrites these buffers.
+            raw, ids, attention, misses = output
+            observed = [x.cpu() for x in attention]
+            patterns.append((case.verify((raw, ids, observed, misses)), observed))
+        assert torch.equal(patterns[0][0], patterns[-1][0])
+        assert not torch.equal(patterns[0][0], patterns[1][0])
         assert not output[-1].cpu().any(), "Identical replay should have zero misses"
 
         if world > 1:
@@ -433,31 +437,22 @@ def run_case(args, world, rank, layout, device):
         elapsed = torch.tensor([microseconds], dtype=torch.float32, device=device)
         if world > 1:
             dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
-        if rank == 0:
-            print(
-                json.dumps(
-                    dict(
-                        status="passed",
-                        layout=layout,
-                        free_slot_first=args.free_slot_first,
-                        indexer_rows_per_rank=len(case.batch.owner.take)
-                        if case.batch.owner
-                        else case.t,
-                        requests=args.requests,
-                        steps=args.steps,
-                        rows=args.rows,
-                        layers=args.layers,
-                        history=args.history,
-                        world=world,
-                        occupied_fraction=case.usage,
-                        reserved_bytes_per_rank=case.payload_bytes,
-                        mode="eager" if args.eager else "graph",
-                        slowest_rank_us_per_group=elapsed.item(),
-                    )
-                ),
-                flush=True,
-            )
-        return patterns
+        return patterns, dict(
+            status="passed",
+            layout=layout,
+            free_slot_first=args.free_slot_first,
+            indexer_rows_per_rank=len(case.batch.owner.take) if case.batch.owner else case.t,
+            requests=args.requests,
+            steps=args.steps,
+            rows=args.rows,
+            layers=args.layers,
+            history=args.history,
+            world=world,
+            occupied_fraction=case.usage,
+            reserved_bytes_per_rank=case.payload_bytes,
+            mode="eager" if args.eager else "graph",
+            slowest_rank_us_per_group=elapsed.item(),
+        )
     finally:
         torch.npu.synchronize()
         graph = output = None
@@ -470,6 +465,23 @@ def run_case(args, world, rank, layout, device):
         gc.collect()
 
 
+def compare_layouts(current, baseline, *, allow_reordered=False):
+    """Keep publication and cache checks exact even when C8 orders close scores differently."""
+    reordered = 0
+    for (ids, outputs), (ref_ids, reference) in zip(current, baseline, strict=True):
+        for value, expected in zip(outputs, reference, strict=True):
+            torch.testing.assert_close(value, expected, rtol=0, atol=0)
+        if not torch.equal(ids, ref_ids):
+            torch.testing.assert_close(ids.sort(-1).values, ref_ids.sort(-1).values, rtol=0, atol=0)
+            reordered += int((ids != ref_ids).sum())
+    if reordered and not allow_reordered:
+        raise AssertionError(
+            f"Top-K order differs at {reordered} positions. Per-row IDs and attention "
+            "outputs match exactly. Use --allow-reordered-topk for a membership comparison."
+        )
+    return reordered
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--requests", type=int, default=2)
@@ -480,6 +492,11 @@ def main():
     parser.add_argument("--layout", choices=["request", "replicated", "both"], default="both")
     parser.add_argument("--owner-packet", choices=["auto", "full"], default="auto")
     parser.add_argument("--free-slot-first", action="store_true")
+    parser.add_argument(
+        "--allow-reordered-topk",
+        action="store_true",
+        help="Allow only within-row permutations with exactly equal attention outputs.",
+    )
     parser.add_argument("--eager", action="store_true")
     args = parser.parse_args()
     rank = int(os.environ.get("LOCAL_RANK", 0))
@@ -498,8 +515,10 @@ def main():
     if args.layout == "request" and world == 1:
         parser.error("Request sharding requires multiple ranks")
     import torch_npu  # noqa: F401
-    from vllm_ascend.utils import enable_custom_op
+    from vllm_ascend.utils import bootstrap_custom_op_env, enable_custom_op
 
+    # CANN discovers the vendor tiling libraries during device initialization.
+    bootstrap_custom_op_env()
     device = torch.device(f"npu:{rank}")
     torch.npu.set_device(device)
     if not enable_custom_op():
@@ -515,12 +534,20 @@ def main():
             else [args.layout]
         )
         baseline = None
+        results = []
         for layout in layouts:
-            values = run_case(args, world, rank, layout, device)
+            values, report = run_case(args, world, rank, layout, device)
             if baseline is not None:
-                for current, ref in zip(values, baseline, strict=True):
-                    torch.testing.assert_close(current, ref, rtol=0, atol=0)
+                report["topk_order_differences"] = compare_layouts(
+                    values, baseline, allow_reordered=args.allow_reordered_topk
+                )
             baseline = values
+            results.append(report)
+        if world > 1:
+            dist.barrier()
+        if rank == 0:
+            for report in results:
+                print(json.dumps(report), flush=True)
     finally:
         if world > 1:
             dist.destroy_process_group()

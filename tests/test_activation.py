@@ -231,7 +231,9 @@ def test_shared_transport_adopts_cpu_and_registers_only_outer_hbm_views(monkeypa
     engine.register_memory.return_value = 0
     engine.unregister_memory.return_value = 0
     monkeypatch.setattr(network_utils, "get_ip", lambda: "127.0.0.1")
-    monkeypatch.setattr(global_te, "get_transfer_engine", lambda host, device_name: engine)
+    acquire, release = Mock(return_value=engine), Mock()
+    monkeypatch.setattr(global_te, "acquire_transfer_engine", acquire)
+    monkeypatch.setattr(global_te, "release_transfer_engine", release)
     manager, host, native, owner = _shared_vllm_mooncake_transport()
     assert host == "127.0.0.1:7112" and native is engine.get_engine() and owner is engine
     assert _shared_vllm_mooncake_transport()[0] is manager
@@ -251,6 +253,12 @@ def test_shared_transport_adopts_cpu_and_registers_only_outer_hbm_views(monkeypa
     assert manager.registered_buffers[1024] == 1024
     manager.release_adopted_buffer(1024, 1024, lambda: 0)
     assert manager.registered_buffers == {4096: 1024}
+    acquire.assert_called_once_with("127.0.0.1", device_name=None)
+    manager.release()
+    release.assert_not_called()
+    manager.release()
+    engine.unregister_memory.assert_called_with(4096)
+    release.assert_called_once_with(engine)
 
 
 def test_replay_does_not_rediscover_external_connectors():

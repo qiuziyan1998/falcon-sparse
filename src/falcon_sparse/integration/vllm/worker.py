@@ -5,7 +5,7 @@
 from dataclasses import replace
 
 from falcon_sparse.core.transfers import Receipt
-from falcon_sparse.runtime.tables import WorkerTables
+from falcon_sparse.runtime.tables import LoadTarget, WorkerTables
 
 from .protocol import Report
 
@@ -15,7 +15,6 @@ class Worker:
         self.rank = rank
         self.store = store
         self.api = store.api
-        self.io = store.io
         self.geometry = geometry
         self.prefill = geometry.options.prefill
         self.tables = WorkerTables(rank, geometry.lanes if self.prefill else 1)
@@ -24,7 +23,7 @@ class Worker:
         for main in geometry.main:
             name = geometry.sibling(main)
             self.groups[main] = (main, name) if name in index else (main,)
-        self.pending = {}
+        self.pending: dict[str, LoadTarget] = {}
         self.retiring = {}
         self.sources = {}
         self.failed_prefills = {}
@@ -65,12 +64,14 @@ class Worker:
         for key in step.loads:
             if key.req in self.pending:
                 raise RuntimeError("Duplicate restore submission")
-            self.pending[key.req] = key
+            target = self.tables.load_target(key, self.geometry.options)
+            self.api.validate_load(key.req, key.epoch, key.attempt, key.checkpoint, target.frontier)
+            self.pending[key.req] = target
         for key in step.admits:
             rows = self.tables.rows.get(key.req)
             if not rows or rows[0].epoch != key.epoch:
                 continue
-            source = self.io.external_source(key.req, key.epoch, rows[0].frontier, key.attempt)
+            source = self.api.source(key.req, key.epoch, rows[0].frontier, key.attempt)
             if source is not None:
                 self.sources[key.req] = source
             if key.checkpoint:
@@ -78,7 +79,7 @@ class Worker:
         for req, epoch, end in step.advances:
             rows = self.tables.rows.get(req)
             if rows and rows[0].epoch == epoch:
-                self.sources[req] = self.io.external_source(req, epoch, end, 0)
+                self.sources[req] = self.api.source(req, epoch, end, 0)
                 self.tables.rows[req] = (replace(rows[0], frontier=end),)
         self.serial = step.serial
         self.step = step
@@ -101,8 +102,7 @@ class Worker:
             return
         if self.active:
             raise RuntimeError(f"Unfinished prefill layer {self.active} before {layer}")
-        for name in self.groups[layer]:
-            self.io.wait_for_layer_load(name)
+        self.api.wait_layers(self.groups[layer])
         self.active = layer
 
     def after_attention(self, layer):
@@ -116,11 +116,7 @@ class Worker:
         event = torch.npu.Event()
         event.record(torch.npu.current_stream())
         names = self.groups[layer]
-        for name in names:
-            self.io.record_layerwise_prefill_bank_use(name, event)
-            self.io.save_kv_layer(name, self.caches[name], None)
-        for name in names:
-            self.io.submit_layerwise_prefill_load(name)
+        self.api.save_layers(names, self.caches, event)
         self.transfer = names
 
     def finish_layer(self, layer):
@@ -130,8 +126,7 @@ class Worker:
             raise RuntimeError("Unmatched Falcon prefill save")
         # The context-parallel tail can have no local attention rows.
         self.after_attention(layer)
-        for name in self.transfer:
-            self.io.finish_layerwise_prefill_save(name)
+        self.api.finish_layers(self.transfer)
         self.transfer = self.active = None
 
     def finalize(self):
@@ -139,13 +134,17 @@ class Worker:
             raise RuntimeError(f"Missing final save for {self.active}")
         self.api.finalize()
         if self.step.windows:
-            completed = self.io.get_completed_decode_window_saves()
+            completed = self.api.completed_windows()
             for save in self.step.windows:
-                # Rank zero publishes only after both group captures, import and
-                # promotion. Every reader checks its own source before reuse.
+                if save.restored:
+                    # All ranks must still own the same admitted source after
+                    # the last-token replay. A missing save is never a hit.
+                    source = self.api.source(save.req, save.epoch, save.end, 0)
+                    if source is None or self.sources.get(save.req) is not source:
+                        raise RuntimeError(f"Stale restored window for {save.req}")
+                elif self.rank == 0 and completed.get(save.req, 0) < save.end:
+                    raise RuntimeError(f"Unconfirmed decode window for {save.req}")
                 if self.rank == 0:
-                    if completed.get(save.req, 0) < save.end:
-                        raise RuntimeError(f"Unconfirmed decode window for {save.req}")
                     self.saves.append(save)
 
     def collect(self, finished):
@@ -153,7 +152,7 @@ class Worker:
         if self.runtime and self.runtime.graph:
             self.pending_source_fences = self.runtime.graph.poll()
         for req in receives:
-            key = self.pending.pop(req)
+            key = self.pending.pop(req).key
             status = self.api.completion(req, key.epoch, key.attempt)
             self.receipts.append(Receipt(key, self.rank, status))
         for req in sends:
@@ -162,7 +161,7 @@ class Worker:
                 self.released.append((req, epoch, self.rank))
 
     def report(self):
-        publication = self.io.build_connector_worker_meta() if self.prefill else None
+        publication = self.api.publication() if self.prefill else None
         checkpoints = self.api.checkpoints() if self.store.checkpoint else ()
         if not (
             publication

@@ -2,14 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the Falcon Sparse project
 """Validated, process-independent options for the Falcon 0.34 port."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from .core.layout import (
     DSAPairedIndexerBlockLayout,
     DSASharedBlockLayout,
-    dsa_scratch_blocks_for_topk,
+    paired_bank_indexer_block_map,
 )
+from .core.plan import QueryPlan
 
 BLOCK = 128
 TOPK = 2048
@@ -27,6 +28,7 @@ class Options:
     banks: int = 1
     require_prefix: bool = False
     free_slot_first: bool = False
+    plan: QueryPlan = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.role not in ("prefill", "decode") or self.indexer_layout not in (
@@ -44,6 +46,9 @@ class Options:
         elif self.banks != 1 or (self.sharded and self.dcp == 1):
             raise ValueError("Request sharding requires DCP>1. Decode has no rotating banks")
 
+        plan = QueryPlan.build(self.spec_tokens, TOPK, BLOCK, prefill=self.prefill)
+        object.__setattr__(self, "plan", plan)
+
     @property
     def prefill(self) -> bool:
         return self.role == "prefill"
@@ -54,7 +59,7 @@ class Options:
 
     @property
     def scratch(self) -> int:
-        return 0 if self.prefill else dsa_scratch_blocks_for_topk(TOPK, BLOCK, 1 + self.spec_tokens)
+        return self.plan.scratch_pages
 
     @property
     def signature(self) -> tuple:
@@ -165,3 +170,14 @@ class Geometry:
             (budget - self.bytes_required(0))
             // (self.slots_per_parent * sum(s for _, s in self.backing())),
         )
+
+
+def indexer_ids(geometry: Geometry, parents: int) -> tuple[int, ...] | None:
+    """Map logical BF16 pages to physical int8 pages, including reserved nulls."""
+    layout = geometry.layout(max(1, parents))
+    if layout.paired_indexer_banks:
+        return paired_bank_indexer_block_map(parents + 1)
+    if geometry.options.prefill and 0 < len(geometry.c8) < len(geometry.index):
+        count = (parents * geometry.slots_per_parent + 1) * layout.indexer_blocks_per_bundle
+        return tuple(range(0, count * 2, 2))
+    return None

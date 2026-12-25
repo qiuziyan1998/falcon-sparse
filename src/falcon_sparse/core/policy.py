@@ -67,7 +67,7 @@ def admit(
         and compact
         and bounded
         and not local
-        and reusable >= options.scratch * BLOCK
+        and reusable >= options.plan.scratch_tokens
     )
     return Offer(verified, reusable, verified, Mode.COMPACT if sparse else Mode.DENSE)
 
@@ -91,9 +91,9 @@ class Demand:
         live, index = ceil_div(end, span), ceil_div(end, BLOCK)
         if offer.mode == Mode.DENSE:
             return cls(live, index, 0, 0, 0)
-        if options.prefill or offer.frontier < options.scratch * BLOCK:
+        if options.prefill or offer.frontier < options.plan.scratch_tokens:
             raise ValueError("A compact prefix must cover the scratch extent")
-        header = ceil_div(options.scratch, bundle) * bundle
+        header = options.plan.reserved_pages(bundle)
         # Keep the whole parent containing the final prompt position on cold
         # bootstrap. The first DCP1 scratch columns are live-table aliases.
         first = max(0, offer.frontier - 1) // (span * bundle) * bundle

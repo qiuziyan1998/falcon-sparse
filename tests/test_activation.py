@@ -79,7 +79,7 @@ def test_real_scheduler_connector(monkeypatch, p, async_mtp):
     )
     connector = KVConnectorFactory.create_connector(engine, KVConnectorRole.SCHEDULER, memory)
     try:
-        io = connector.store.io
+        io = connector.store.api.io
         assert io.config.pd_role == ("sender" if p else "receiver")
         assert bool(connector.store.admission) == p
         assert connector.store.checkpoint != p
@@ -161,7 +161,7 @@ def test_register_worker_views_and_wire_geometry(monkeypatch, p, uniform):
     caches = allocate_views(memory.geometry, memory.usable_parents, "cpu")
     storage = Storage(engine, KVConnectorRole.WORKER, memory, worker=True)
     storage.api.register_kv_caches(caches)
-    io = storage.io
+    io = storage.api.io
     assert tuple(io._latent_layer_names) == memory.geometry.main
     assert tuple(io._indexer_layer_names) == memory.geometry.index
     assert io.lmcache_engine_metadata.indexer_c8_layout.c8_layers == (
@@ -305,3 +305,39 @@ def test_free_slot_policy_is_local_to_the_engine_signature():
     extra["free_slot_first"] = "false"
     with pytest.raises(ValueError, match="free_slot_first"):
         provider.signature(engine)
+
+
+def test_resident_method_changes_only_the_decoder_signature():
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+
+    from falcon_sparse.backends.ascend.resident import Planner
+    from falcon_sparse.integration.vllm_ascend.provider import Provider
+
+    class Alternative(Provider):
+        resident_method = "another.planner.Method"
+
+    assert resolve_obj_by_qualname(Provider.resident_method) is Planner
+    for p in (True, False):
+        engine, _ = configured(p)
+        assert (Provider.signature(engine) == Alternative.signature(engine)) == p
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"api_version": 2},
+        {"api_version": True},
+        {"api_version": 1},
+        {"api_version": 1, "accounts_for_physical_pool": 1},
+    ],
+)
+def test_invalid_provider_is_rejected_before_caching(monkeypatch, fields):
+    engine, _ = configured(False)
+    transfer = engine.kv_transfer_config
+    if hasattr(transfer, "_ascend_sfa_provider"):
+        del transfer._ascend_sfa_provider
+    connector = NS(get_ascend_sfa_provider=lambda: NS(**fields))
+    monkeypatch.setattr(KVConnectorFactory, "get_connector_class", lambda _: connector)
+    with pytest.raises(ValueError, match="provider"):
+        get_sfa_provider(engine)
+    assert not hasattr(transfer, "_ascend_sfa_provider")

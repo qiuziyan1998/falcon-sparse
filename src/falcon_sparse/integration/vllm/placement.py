@@ -1,16 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the Falcon Sparse project
-"""Optional collective RPC used by the Falcon-Infer RemoteFill proxy."""
+"""Decoder worker extension for RemoteFill placement and RPC waiting."""
+
+from vllm.distributed import kv_transfer
+
+from .connector import FalconDecodeConnector
 
 
 class Placement:
+    @staticmethod
+    def prefer_cooperative_rpc_wait() -> bool:
+        """Give the loader time to run only while KV imports are outstanding."""
+        if not kv_transfer.has_kv_transfer_group():
+            return False
+        connector = kv_transfer.get_kv_transfer_group()
+        return isinstance(connector, FalconDecodeConnector) and bool(connector.worker.pending)
+
     def get_mooncake_placement_info(self):
         """Describe only TP0. The proxy addresses local and global DP ranks separately."""
-        from vllm.distributed.kv_transfer import get_kv_transfer_group
-
-        from .connector import FalconDecodeConnector
-
-        connector = get_kv_transfer_group()
+        connector = kv_transfer.get_kv_transfer_group()
         if not isinstance(connector, FalconDecodeConnector) or connector.worker.rank != 0:
             return None
         remote = connector.store.api.placement()

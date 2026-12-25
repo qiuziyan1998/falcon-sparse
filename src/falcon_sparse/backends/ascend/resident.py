@@ -57,7 +57,7 @@ def resident_shard_count(
 ) -> int:
     """Resolve the request-wide shard count from one row partition setting."""
     if mtp not in (1, 2):
-        raise ValueError("sorted resident path supports only MTP=1 or MTP=2")
+        raise ValueError("sorted resident path supports only one or two query rows")
     if (
         shards_per_row < 1
         or shards_per_row > MAX_RESIDENT_SHARDS_PER_ROW
@@ -157,7 +157,7 @@ def allocate_sorted_resident_workspace(
     device: torch.device,
     shard_count: int | None = None,
 ) -> SortedResidentWorkspace:
-    """Allocate fixed-address workspaces for MTP=1 or MTP=2."""
+    """Allocate fixed-address workspaces for one or two query rows."""
     if request_count <= 0:
         raise ValueError("request count must be positive")
     shard_count = _resolve_resident_shard_count(mtp, shard_count)
@@ -224,6 +224,8 @@ class Planner:
         self.width = width
         self.world = world
         self.rank = rank
+        self.capacity = capacity
+        self.device = device
         self.workspace = allocate_sorted_resident_workspace(capacity, width, device=device)
         self.counts = (
             torch.empty((capacity * width, 16), device=device, dtype=torch.int32)
@@ -231,6 +233,12 @@ class Planner:
             else None
         )
         self._views = {}
+
+    def allocate_state(self) -> SortedResidentState:
+        """The method owns persistent history, shared only by a producer's followers."""
+        return allocate_sorted_resident_state(
+            self.capacity, self.capacity, self.width, device=self.device
+        )
 
     def _prefix(self, n):
         if n not in self._views:

@@ -42,14 +42,11 @@ class Pending:
             self.seen[rank] = "failed"
         if len(self.seen) < self.participants:
             return None
-        if self.cancelled or "failed" in self.seen.values():
+        if self.cancelled:
             return "failed"
+        statuses = set(self.seen.values())
+        if statuses == {"ready"}:
+            return "ready"
         # Some ranks may already have imported KV. A second attempt is safe
         # only after a unanimous, pre-DMA miss.
-        if "retry" in self.seen.values():
-            return (
-                "retry"
-                if self.key.checkpoint and all(s == "retry" for s in self.seen.values())
-                else "failed"
-            )
-        return "ready"
+        return "retry" if self.key.checkpoint and statuses == {"retry"} else "failed"

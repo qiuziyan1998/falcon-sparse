@@ -4,6 +4,8 @@
 
 import torch
 from vllm.distributed.kv_transfer import has_kv_transfer_group
+from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm_ascend.sfa_provider import get_sfa_provider
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 from falcon_sparse.integration.vllm.forward import ForwardConnector
@@ -21,6 +23,10 @@ class FalconRunner(NPUModelRunner):
 
     def _reserve(self, g):
         if self.falcon is None:
+            method = None
+            if not g.options.prefill:
+                provider = get_sfa_provider(self.vllm_config)
+                method = resolve_obj_by_qualname(provider.resident_method)
             self.falcon = Runtime(
                 g,
                 self.max_model_len,
@@ -28,6 +34,7 @@ class FalconRunner(NPUModelRunner):
                 self.max_num_tokens,
                 self.dcp_rank,
                 self.device,
+                method=method,
             )
 
     @torch.inference_mode()
@@ -61,6 +68,10 @@ class FalconRunner(NPUModelRunner):
 
             with registry.activate():
                 register_warmup(self.falcon.g, self.dcp_rank)
+                if self.falcon.pipeline is not None:
+                    warm = getattr(self.falcon.pipeline.planner, "register_warmup", None)
+                    if warm is not None:
+                        warm(self.falcon.g, self.dcp_rank)
         if worker and self.falcon.g.c8:
             self.falcon_zero = Zeroer(self, self.falcon)
         for group_list in [*self.attn_groups, *getattr(self.speculator, "attn_groups", ())]:

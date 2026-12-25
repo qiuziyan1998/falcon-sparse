@@ -31,6 +31,16 @@ class Scripted:
         self.calls = []
         self.cleaned = []
 
+    resident_cold_load_enabled = True
+
+    def has_pending_control(self):
+        return False
+
+    def prefill(self, *args):
+        from lmcache.integration.vllm.sparse_session import make_prefill
+
+        return make_prefill(*args, block=128, chunk=1024)
+
     def lookup(self, req, tokens, settings, generation):
         self.calls.append((req, len(tokens), generation))
         return next(self.hits)
@@ -134,9 +144,7 @@ def create(
     def connect(self, config, role, cache, worker):
         self.options = replace(cache.geometry.options, require_prefix=strict)
         self.api = api
-        self.io = NS(
-            has_pending_control=lambda: False, store_async=True, _resident_cold_load_enabled=True
-        )
+        self.async_saves = True
         self.checkpoint = not p
         self.window = window
         self.admission = None
@@ -235,7 +243,8 @@ def test_four_bank_miss_followed_by_chunk_reload(monkeypatch):
 
 
 @pytest.mark.parametrize("aborted", [True, False])
-def test_failed_receive_and_abort_are_drained_exactly_once(monkeypatch, aborted):
+@pytest.mark.parametrize("status", ["failed", "unknown"])
+def test_failed_receive_and_abort_are_drained_exactly_once(monkeypatch, aborted, status):
     s = create(monkeypatch, [16384])
     r = request("cold", 16384)
     s.add_request(r)
@@ -243,7 +252,7 @@ def test_failed_receive_and_abort_are_drained_exactly_once(monkeypatch, aborted)
     (key,) = first.kv_connector_metadata.loads
     if aborted:
         s.finish_requests(["cold"], RequestStatus.FINISHED_ABORTED)
-    update(s, first, votes(key, range(7), [2]))
+    update(s, first, votes(key, range(7), [2], status))
     assert s.kv_cache_manager.usage > 0 and not s.falcon.retiring
     result = update(s, s.schedule(), votes(key, [7]))
     if not aborted:
@@ -270,7 +279,35 @@ def test_short_prefix_and_dense_placements(monkeypatch, n, hit):
     assert len(s.falcon.pool.active["b"].index) == (n + 127) // 128
 
 
-def test_mtp_padded_last_token_and_resume_checkpoint(monkeypatch):
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("checkpoint,outputs", [(True, 1), (False, 4)])
+def test_reset_without_sealable_tail(monkeypatch, asynchronous, checkpoint, outputs):
+    s = create(monkeypatch, [16384, 16384], asynchronous=asynchronous, mtp=True, strict=True)
+    s.falcon.store.checkpoint = checkpoint
+    r = request("early", 16384)
+    s.add_request(r)
+    step = s.schedule()
+    (first,) = step.kv_connector_metadata.loads
+    update(s, step, votes(first))
+    for _ in range(outputs):
+        update(s, s.schedule(), ids=[[34]])
+    assert s.reset_prefix_cache(reset_running_requests=True)
+    assert r.num_preemptions == 1 and r.drop_stale_output
+    step = s.schedule()
+    assert not step.kv_connector_metadata.storage.preemption_captures
+    if outputs == 1:
+        (reload,) = step.kv_connector_metadata.loads
+        assert reload.epoch != first.epoch and not reload.checkpoint
+        update(s, step, votes(reload))
+        assert s.schedule().num_scheduled_tokens == {"early": 2}  # Last input plus one MTP row.
+    else:
+        (out,) = update(s, step)[0].outputs
+        assert out.request_id == r.request_id and out.finish_reason == FinishReason.ERROR
+        assert not s.requests and not s.kv_cache_manager.usage
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_mtp_padded_last_token_and_resume_checkpoint(monkeypatch, reset):
     from lmcache.integration.vllm.preemption_checkpoint import CheckpointResult
 
     s = create(monkeypatch, [16384, 16385], mtp=True)
@@ -285,8 +322,13 @@ def test_mtp_padded_last_token_and_resume_checkpoint(monkeypatch):
     for _ in range(2):
         update(s, s.schedule(), ids=[[34]])
     assert r.num_tokens == 16387
-    s.running.remove(r)
-    assert s._preempt_or_recompute(r, 0)
+    if reset:
+        assert s.reset_prefix_cache(reset_running_requests=True)
+        assert r.drop_stale_output
+    else:
+        s.running.remove(r)
+        assert s._preempt_or_recompute(r, 0)
+    assert r.num_preemptions == 1
     step = s.schedule()
     (capture,) = step.kv_connector_metadata.storage.preemption_captures
     assert capture.dcp_write_layout.live_origin == 0
@@ -309,7 +351,8 @@ def test_mtp_padded_last_token_and_resume_checkpoint(monkeypatch):
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_restore_changes_owner_without_accepting_stale_rank_votes(monkeypatch, asynchronous):
+@pytest.mark.parametrize("reset", [False, True])
+def test_restore_changes_owner_without_accepting_stale_rank_votes(monkeypatch, asynchronous, reset):
     from lmcache.integration.vllm.preemption_checkpoint import CheckpointResult
 
     n = 61441
@@ -323,8 +366,11 @@ def test_restore_changes_owner_without_accepting_stale_rank_votes(monkeypatch, a
     update(s, step, votes(old))
     for _ in range(5):
         update(s, s.schedule(), ids=[[34]])
-    s.running.remove(r)
-    assert s._preempt_or_recompute(r, 0)
+    if reset:
+        assert s.reset_prefix_cache(reset_running_requests=True)
+    else:
+        s.running.remove(r)
+        assert s._preempt_or_recompute(r, 0)
     # Another import reuses this owner's resources on the capture step.
     s.add_request(request("other", 512))
     step = s.schedule()
@@ -431,8 +477,9 @@ def test_checkpoint_restore_miss_unanimous_retry(monkeypatch, strict):
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_decode_window_advances_only_after_commit(monkeypatch, asynchronous):
-    s = create(monkeypatch, [61440], window=1024, asynchronous=asynchronous)
+@pytest.mark.parametrize("hit", [61439, 61440])
+def test_decode_window_advances_only_after_commit(monkeypatch, asynchronous, hit):
+    s = create(monkeypatch, [hit], window=1024, asynchronous=asynchronous)
     r = request("window", 61440)
     s.add_request(r)
     step = s.schedule()
@@ -445,13 +492,24 @@ def test_decode_window_advances_only_after_commit(monkeypatch, asynchronous):
     (save,) = store.kv_connector_metadata.windows
     assert (save.start, save.end) == (60416, 61440)
     assert s.falcon.lanes[r.request_id].coverage.visible == 61439
-    (descriptor,) = store.kv_connector_metadata.storage.requests
-    assert descriptor.save_spec.can_save_indexer
-    assert descriptor.dcp_indexer_owner == s.falcon.pool.active[r.request_id].owner
+    assert save.restored == (hit == 61440)
+    if hit == 61440:
+        assert not store.kv_connector_metadata.storage.requests
+    else:
+        (descriptor,) = store.kv_connector_metadata.storage.requests
+        assert descriptor.save_spec.can_save_indexer
+        assert descriptor.dcp_indexer_owner == s.falcon.pool.active[r.request_id].owner
+    lane = s.falcon.lanes[r.request_id]
+    before = replace(lane.coverage)
+    with pytest.raises(RuntimeError, match="accepted prefix"):
+        s.falcon.commit_window(save, save.end - 1)
+    assert lane.saving == save and lane.coverage == before and not s.falcon.advances
     # An old completion for the same ID cannot release this generation.
     stale = replace(save, epoch=op.epoch + 5)
     update(s, store, Report(windows=(stale,)), ids=[[54]])
     assert s.falcon.lanes[r.request_id].saving == save
+    assert not s.reset_prefix_cache(reset_running_requests=True)
+    assert r in s.running and not r.num_preemptions
     hold = s.schedule()
     assert not hold.kv_connector_metadata.windows
     update(s, hold, Report(windows=(save,)), ids=[[55]])
@@ -506,6 +564,49 @@ def test_residency_uses_full_draft_horizon(monkeypatch, limit, streaming, reside
     if resident:
         assert all(a.live) and row.dsa_dcp_load is not None
     assert r.num_computed_tokens == r.num_tokens - 1
+
+
+def test_engine_owns_victim_order_and_excludes_pending_readers(monkeypatch):
+    from vllm.v1.core.sched.request_queue import SchedulingPolicy
+
+    s = create(monkeypatch, [], asynchronous=True)
+    s.running = [request(name, 10) for name in ("early", "a", "b", "saving", "busy", "other")]
+    for i, r in enumerate(s.running):
+        r.priority = 50 if i == 0 else i
+        r.last_sched_seq = 5 if r.request_id == "busy" else 4
+    s.defer_block_free = True
+    s.processed_step_seq = 4
+    s.falcon.lanes["saving"] = NS(saving=object())
+    monkeypatch.setattr(s.falcon.pool, "helpful", lambda req, victim: victim != "other")
+    current = s.running[1]
+    s.policy = SchedulingPolicy.FCFS
+    assert s._preemption_victim_index(current, 1) == 2
+    assert s._preemption_victim_index(current, 3) is None
+    s.policy = SchedulingPolicy.PRIORITY
+    assert s._preemption_victim_index(current, 1) == 0
+    s.running[0].priority = 0
+    assert s._preemption_victim_index(current, 1) == 2
+    s.processed_step_seq = 5
+    assert s._preemption_victim_index(current, 1) == 4
+
+
+def test_detached_pages_are_not_reused_until_last_reader(monkeypatch):
+    s = create(monkeypatch, [], asynchronous=True)
+    s.defer_block_free = True
+    s.processed_step_seq = 3
+    r = request("held", 8)
+    r.last_sched_seq = 5
+    returned = []
+    monkeypatch.setattr(s.kv_cache_manager.block_pool, "free_blocks", returned.extend)
+    pages = [s.kv_cache_manager.block_pool.null_block]
+    s.release_retained_kv_blocks(r, pages)
+    s.processed_step_seq = 4
+    s._drain_deferred_frees()
+    assert not returned
+    s.processed_step_seq = 5
+    s._drain_deferred_frees()
+    s._drain_deferred_frees()
+    assert returned == pages
 
 
 def test_release_in_progress_avoids_spurious_preemption(monkeypatch):
@@ -581,7 +682,8 @@ def test_prefill_reuses_only_verified_lookup_hashes(monkeypatch, mutate):
         return 0
 
     client.lookup = lookup
-    io = session.io = store.io = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    session.block, session.chunk = 128, store.chunk
+    io = session.io = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
     io.__dict__.update(
         _manager=NS(lookup_client=client),
         kv_role="kv_both",

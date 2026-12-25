@@ -190,8 +190,24 @@ def test_mask_null_block_positive_offset_and_padding():
 def test_replicated_staging_never_creates_owner_arrays(world):
     g = geometry(world, "mixed", False)
     s = Staging(g, 65536, 8, 4096, "cpu")
-    batch = s.stage(2, 4, None, None)
+    batch = s.stage(2, 4)
     assert batch.owner is None and batch.lanes is None
+    assert batch.packed is not None and batch.restore is not None
+
+
+def test_owner_staging_switches_between_direct_and_fallback_rows():
+    stage = Staging(geometry(4), 8192, 4, 16, "cpu")
+    table = LocalTable(1, 1, 0, 0, (), (1,), (1,), 1)
+    for width in (2, 5, 1, 3, 2):
+        batch = stage.stage(1, width, ("x",), (0,), (0, width), ((table,),))
+        assert batch.owner.valid.all()
+        if width <= 2:
+            assert batch.lanes is not None
+            assert batch.packed is batch.restore is None
+        else:
+            assert batch.lanes is None
+            assert batch.packed.tolist() == [-1, -1]
+            assert batch.restore.tolist() == [-1] * width
 
 
 @pytest.mark.parametrize("prefill", [False, True])

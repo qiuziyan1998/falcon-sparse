@@ -114,7 +114,7 @@ def test_meta_dispatch_aliases_only_the_returned_counts(monkeypatch):
     ):
         g = geometry(world, "mixed", owner, False)
         stage = staging.Staging(g, 16384, 2, 4, "meta")
-        batch = stage.stage(2, 4, None, None)
+        batch = stage.stage(2, 4)
         batch.positions = torch.empty(4, dtype=torch.long, device="meta")
         planner = resident.Planner(2, 2, world, 0, "meta", free_slot_first=free)
         _, selected = planner.owned if owner else planner.direct

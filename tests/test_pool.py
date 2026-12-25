@@ -100,6 +100,23 @@ def test_compact_rows_charge_one_owner_and_no_replicated_keys(world):
     assert not pool.pages and pool.usage == 0 and not any(pool.holes)
 
 
+@pytest.mark.parametrize("world", [4, 8])
+def test_long_request_does_not_concentrate_short_requests_on_one_owner(world):
+    pool = Pool(geometry(world), 512)
+    lengths = [61440] + [8192] * (world - 1)
+    for i, n in enumerate(lengths):
+        add(pool, str(i), n, admit(pool.options, n, n))
+    assert [a.owner for a in pool.active.values()] == list(range(world))
+    # Growth must keep the assignment even if another rank now has less work.
+    free(pool, "1")
+    first = pool.active["0"]
+    assert add(pool, "0", lengths[0] + 129, first.offer).owner == first.owner
+    assert add(pool, "next", 8192).owner == 1
+    for req in list(pool.active):
+        free(pool, req)
+    assert not any(pool.work) and pool.usage == 0
+
+
 def test_rollback_on_partial_growth_and_release_after_detach():
     pool = Pool(geometry(), 256)
     t = add(pool, "r", 8192)

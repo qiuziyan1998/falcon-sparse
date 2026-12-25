@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the Falcon Sparse project
 """Meet Falcon-KV's graph ABI without duplicating a pointer slab per graph size."""
 
-from copy import copy
-
 import torch
 
 
@@ -17,39 +15,26 @@ class GraphSources:
     """
 
     def __init__(self, caches, names, capacity, max_tokens, chunk, device):
-        from lmcache.v1.npu_connector.sparse_graph import SparseGraphTransfer
+        from lmcache.v1.npu_connector.sparse_graph import SparseGraphBindings
         from lmcache.v1.rpc.storage_lifetime import NativeSourceLifetime
 
         slots = torch.empty(1, dtype=torch.int64, device=device)
-        self.buffers = tuple(
-            SparseGraphTransfer(caches[name], slots, chunk, max_tokens, capacity) for name in names
+        self.tables = SparseGraphBindings(
+            [caches[name] for name in names], slots, chunk, max_tokens, capacity
         )
         self.lifetime = NativeSourceLifetime(torch.npu.Event, self._fatal)
         self.current = {}
         self.stream = None
-        self.capacity = capacity
-        self.views = {}
         self.bound = ()
         self.width = 0
+        self._leases_current = False
 
     @staticmethod
     def _fatal(message):
         raise RuntimeError(message)
 
     def view(self, n):
-        if n not in self.views:
-            if not 0 < n <= self.capacity:
-                raise ValueError("The graph exceeds the preallocated source table")
-            views = []
-            for original in self.buffers:
-                t = copy(original)
-                t.request_capacity = n
-                # Each view is contiguous for the two-plane native ABI.
-                t.ptrs = original.ptrs.view(-1)[: 2 * n * t.capacity].view(2, -1)
-                t.valid_tokens = original.valid_tokens[:n]
-                views.append(t)
-            self.views[n] = tuple(views)
-        return self.views[n]
+        return self.tables.view(n)
 
     def collect(self, active):
         """Retire by allocation identity. Reordering a batch never unpins its KV."""
@@ -58,6 +43,8 @@ class GraphSources:
             if active.get(req) is not old:
                 self.lifetime.retire_source(old)
                 del self.current[req]
+                # Matching pointer values cannot authorize a retired lease.
+                self._leases_current = False
 
     def poll(self) -> bool:
         """Keep control-only steps alive until the last device read is fenced."""
@@ -72,7 +59,8 @@ class GraphSources:
         self.stream = stream
         tokens = tuple(s.binding_token if s is not None else None for s in sources)
         if (
-            self.width == n
+            self._leases_current
+            and self.width == n
             and len(tokens) == len(self.bound)
             and all(a is b for a, b in zip(tokens, self.bound, strict=True))
         ):
@@ -83,23 +71,20 @@ class GraphSources:
                     raise RuntimeError("Process-mode sparse sources must carry an import lease")
                 self.lifetime.note(source, stream)
                 self.current[req] = source
-        transfers = self.view(n)
         changed = None
         if self.width == n:
             old = self.bound
-            different = tuple(
+            changed = tuple(
                 i
                 for i in range(max(len(old), len(tokens)))
                 if (old[i] if i < len(old) else None)
                 is not (tokens[i] if i < len(tokens) else None)
             )
-            changed = transfers[0].plan_bind_update(sources, different)
         self.width = 0
-        if changed != ():
-            for i, t in enumerate(transfers):
-                t.bind_batch(sources, i, lanes=changed)
+        transfers = self.tables.bind(n, sources, changed)
         self.width = n
         self.bound = tokens
+        self._leases_current = True
         return transfers
 
     def close(self):
@@ -107,3 +92,4 @@ class GraphSources:
         self.current.clear()
         self.bound = ()
         self.width = 0
+        self._leases_current = False

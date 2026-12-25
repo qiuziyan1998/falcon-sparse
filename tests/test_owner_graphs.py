@@ -3,13 +3,13 @@
 """Drive V2's actual capture loop with CPU stand-ins for graph recording."""
 
 from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from types import SimpleNamespace as NS
 
 import numpy as np
 import pytest
 import torch
 from test_pool import geometry
-from test_rows import inputs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu import cudagraph_utils as cg
 
@@ -41,9 +41,11 @@ def batch(stage, rank, owners, q, pad=0):
         )
         for i, (name, owner) in enumerate(zip(names, owners, strict=True), 1)
     }
-    model = inputs(names, list(range(len(owners))), np.arange(len(owners) + 1) * q)
+    offsets = tuple(np.arange(len(owners) + 1) * q)
     n = len(names) + pad
-    return stage.stage(n, n * q, model, NS(rank=rank, tables=NS(rows=rows)))
+    return stage.stage(
+        n, n * q, tuple(names), tuple(range(len(owners))), offsets, tuple(rows.values()), rank
+    )
 
 
 @pytest.mark.parametrize("world", [2, 4, 8])
@@ -72,7 +74,7 @@ def test_target_and_draft_capture_replay_and_recapture(monkeypatch, world, q):
     monkeypatch.setattr(torch.cuda, "CUDAGraph", graph)
 
     def prepare(desc, warmup):
-        b = stage.stage(desc.num_reqs, desc.num_tokens, None, None)
+        b = stage.stage(desc.num_reqs, desc.num_tokens)
         assert not b.owner.valid.any()
         return lambda mode: None
 
@@ -101,6 +103,22 @@ def test_target_and_draft_capture_replay_and_recapture(monkeypatch, world, q):
             words = b.lanes & 0xFFFFFFFF
             assert (words[words > 0] <= cap * q * world).all()
     assert cg.compilation_counter.num_cudagraph_captured == 8
+
+
+def test_layout_variant_preserves_future_descriptor_fields_and_rejects_composition():
+    @dataclass(frozen=True, slots=True)
+    class NewDescriptor(cg.BatchExecutionDescriptor):
+        extra: int = 0
+
+    stage = Staging(geometry(4), 8192, 8, 16, "cpu")
+    desc = NewDescriptor(CUDAGraphMode.FULL, 8, 4, 2, extra=17)
+    target = manager(desc)
+    register_owner_graphs(stage, target, None)
+    narrow = target._variants.packed[desc]
+    assert narrow == replace(desc, input_layout=(1, 2))
+    assert type(narrow) is NewDescriptor and narrow.extra == 17
+    with pytest.raises(ValueError, match="custom input layout"):
+        register_owner_graphs(stage, manager(narrow), None)
 
 
 def test_eager_packing_and_unsupported_shapes():
@@ -149,7 +167,7 @@ def test_real_dispatch_preserves_padding_and_cleans_up_failed_capture(monkeypatc
     assert target.dispatch(3, 5, None, 0).cg_mode == CUDAGraphMode.NONE
     batch(stage, 5, [2, 0, 4], 2, pad=1)
     narrow = target._variants.select(desc)
-    assert narrow != desc and narrow.owner_tokens == 2
+    assert narrow != desc and narrow.input_layout == (1, 2)
     batch(stage, 5, [2, 0, 2], 2, pad=1)
     assert target._variants.select(desc) == desc
     target.release_graphs()
@@ -164,5 +182,5 @@ def test_real_dispatch_preserves_padding_and_cleans_up_failed_capture(monkeypatc
     with pytest.raises(RuntimeError, match="warmup failed"):
         target.capture(fail_capture)
     assert stage.capture_capacity is None and not target._graphs_captured
-    dummy = stage.stage(4, 8, None, None)
+    dummy = stage.stage(4, 8)
     assert len(dummy.owner.take) == 8

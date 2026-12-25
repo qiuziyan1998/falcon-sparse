@@ -6,6 +6,9 @@ Falcon by the external KV connector in [examples/serve.sh](examples/serve.sh).
 Installing this package creates no global hooks. A launch without a Falcon
 connector continues to use the engine's normal scheduler and attention.
 
+The [interface guide](DESIGN.md) explains memory ownership, capture layouts,
+resident method replacement and the limits of future MTP and scratch plans.
+
 Read the [audit report](AUDIT.md) for exact baselines, corrected defects,
 test coverage and the remaining device checks. The default 20K launcher is
 a smoke test. Use the [long-context comparison](#4-compare-streaming-performance)

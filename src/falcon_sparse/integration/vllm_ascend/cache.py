@@ -40,7 +40,7 @@ class MainSpec(AscendMLAAttentionSpec):
         main = ceil_div(n, BLOCK * g.options.dcp * layout.latent_blocks_per_bundle)
         if g.options.prefill:
             main = ceil_div(g.lanes * main, g.slots_per_parent)
-        elif g.options.dcp > 1 and n > g.options.scratch * BLOCK:
+        elif g.options.dcp > 1 and n > g.options.plan.scratch_tokens:
             # Full hits retain the parent containing the last restored token.
             # Its replay (or MTP lookahead) can cross into the next parent.
             main = max(main, ceil_div(g.options.scratch, layout.latent_blocks_per_bundle) + 2)

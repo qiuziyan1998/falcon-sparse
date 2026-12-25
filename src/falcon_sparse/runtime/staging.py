@@ -24,11 +24,15 @@ def upload(dst, array):
 @dataclass(slots=True)
 class Selection:
     take: torch.Tensor
-    valid: torch.Tensor
     seq: torch.Tensor
     present: torch.Tensor
     ends: torch.Tensor
     inverse: torch.Tensor
+
+    @property
+    def valid(self):
+        """Expose the diagnostic mask without uploading it on every routing change."""
+        return torch.arange(len(self.take), device=self.take.device) < self.ends[-2]
 
 
 @dataclass(slots=True)
@@ -39,8 +43,8 @@ class Batch:
     origins: torch.Tensor
     requests: torch.Tensor
     boundary: torch.Tensor
-    packed: torch.Tensor
-    restore: torch.Tensor
+    packed: torch.Tensor | None
+    restore: torch.Tensor | None
     owner: Selection | None
     lanes: torch.Tensor | None
     long: bool
@@ -59,7 +63,7 @@ class Staging:
 
     def __init__(self, g: Geometry, max_seq, max_reqs, max_tokens, device):
         self.geometry = g
-        self.width = 1 + g.options.spec_tokens
+        self.width = g.options.plan.target_rows
         self.banks = bank_numbers(g)
         self.device = device
         self.capacity = max_reqs + 1  # The V2 TND padding row.
@@ -104,7 +108,6 @@ class Staging:
         if g.options.sharded:
             self.owner = Selection(
                 buffer(T, dtype=torch.int64),
-                buffer(T, dtype=torch.bool),
                 buffer(R + 1, dtype=torch.int64),
                 buffer(R + 1, dtype=torch.bool),
                 buffer(R + 1),
@@ -112,7 +115,7 @@ class Staging:
             )
             self.lanes = buffer(R * self.width, dtype=torch.int64)
         self.signature = None
-        self.layout = None
+        self.long = False
 
     def _addresses(self, rows, n, owner):
         # Owner order and physical pages change with the row signature, not
@@ -138,23 +141,16 @@ class Staging:
             )
         upload(self.index[:, :m], index)
 
-    def stage(self, n, t, input_batch, worker):
+    def stage(self, n, t, ids=(), slots=(), starts=(0,), rows=(), rank=0):
+        """Stage host tuples in model order. An empty order selects capture geometry."""
         if not 0 < n <= self.capacity or not 0 < t <= self.tokens:
             raise ValueError(f"Falcon batch outside reserved geometry ({n} rows, {t} tokens)")
-        if input_batch is None:
-            ids = slots = rows = ()
-            starts = (0,)
-        else:
-            ids = tuple(input_batch.req_ids[: input_batch.num_reqs])
-            slots = tuple(input_batch.idx_mapping_np[: len(ids)])
-            starts = tuple(input_batch.query_start_loc_np[: len(ids) + 1])
-            rows = tuple(worker.tables.rows[req] for req in ids)
         order = tuple((r[0].epoch, r[0].version, r[0].frontier) for r in rows)
         capacity = None
         if self.owner:
             capacity = (
                 self.capture_capacity
-                if input_batch is None
+                if not ids
                 else (0, 0)
                 if self.eager_owners
                 else self.owner_buckets.get((n, t))
@@ -170,13 +166,13 @@ class Staging:
                     ids,
                     slots,
                     starts,
-                    worker.rank if worker else 0,
+                    rank,
                     n,
                     t,
                     owner_capacity=capacity,
                 )
                 self._stage_routing(layout)
-                self.layout = layout.long
+                self.long = layout.long
                 owner = layout.owner
             self._addresses(rows, n, owner)
             if owner:
@@ -198,12 +194,12 @@ class Staging:
             r, k = self.owner_shape
             owner = Selection(
                 o.take[:k],
-                o.valid[:k],
                 o.seq[: r + 1],
                 o.present[: r + 1],
                 o.ends[: r + 1],
                 o.inverse[:t],
             )
+        direct = owner is not None and not self.long
         return Batch(
             self.main[0, :n],
             self.states[:n],
@@ -211,22 +207,27 @@ class Staging:
             self.origins[:n],
             self.requests[:model],
             self.boundary[:model],
-            self.packed[:count],
-            self.restore[:t],
+            None if direct else self.packed[:count],
+            None if direct else self.restore[:t],
             owner,
-            self.lanes[:count] if self.lanes is not None else None,
-            self.layout,
+            self.lanes[:count] if direct else None,
+            self.long,
         )
 
     def _stage_routing(self, layout):
         def copy(dst, src):
             upload(dst[: len(src)], src)
 
-        for name in ("states", "epochs", "origins", "requests", "boundary", "packed", "restore"):
+        for name in ("states", "epochs", "origins", "requests", "boundary"):
             copy(getattr(self, name), getattr(layout, name))
+        # Native owner planning consumes lanes directly. Only the fallback
+        # kernels use a separate model-row packing and restoration map.
+        if layout.lanes is None:
+            copy(self.packed, layout.packed)
+            copy(self.restore, layout.restore)
+        else:
+            copy(self.lanes, layout.lanes)
         if layout.owner:
             self.owner_shape = (len(layout.owner.seq) - 1, len(layout.owner.take))
             for field in fields(layout.owner):
                 copy(getattr(self.owner, field.name), getattr(layout.owner, field.name))
-            if layout.lanes is not None:
-                copy(self.lanes, layout.lanes)

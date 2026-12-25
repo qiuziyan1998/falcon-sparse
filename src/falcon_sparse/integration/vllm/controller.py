@@ -18,6 +18,12 @@ from .protocol import Report, Step, Window
 logger = init_logger(__name__)
 
 
+def accepted_kv_end(request) -> int:
+    """V2 counts scheduled tokens early. A sampled correction has no KV yet."""
+    completed = request.num_computed_tokens - request.num_in_flight_tokens
+    return min(request.num_tokens - 1, completed)
+
+
 @dataclass(slots=True)
 class Lane:
     settings: dict
@@ -34,6 +40,10 @@ class Lane:
     allocated: bool = False
     received: bool = False
     terminal: str = ""
+
+    def detach(self):
+        self.allocated = False
+        self.coverage = self.attempt = None
 
 
 class Controller:
@@ -76,7 +86,7 @@ class Controller:
             or self.releases
             or self.checkpoints
             or self.coord.retired
-            or self.store.io.has_pending_control()
+            or self.store.api.has_pending_control()
         )
 
     def _discard_checkpoint(self, req, lane, reason):
@@ -209,6 +219,17 @@ class Controller:
             lane.coverage = Coverage(offer.restore, offer.frontier)
             lane.next_save = offer.frontier // self.store.chunk * self.store.chunk
 
+    def prepare_reset(self, running):
+        # A window save still reads the allocation. Refuse the whole reset
+        # before touching any request, so the caller can retry after its fence.
+        if any(self.lanes[r.request_id].saving for r in running):
+            return False
+        for r in running:
+            if not self.preempt(r, r.num_computed_tokens):
+                # No sealable tail. Let normal admission validate the prefix.
+                self.lanes[r.request_id].detach()
+        return True
+
     def preempt(self, r, end):
         req = r.request_id
         lane = self.lanes.get(req)
@@ -237,8 +258,7 @@ class Controller:
         )
         self.checkpoints[req] = cp
         self.captures.append(cp.capture)
-        lane.allocated = False
-        lane.coverage = lane.attempt = None
+        lane.detach()
         return True
 
     def _checkpoint_controls(self, requests):
@@ -295,18 +315,22 @@ class Controller:
             if lane.coverage is None or lane.saving is not None:
                 continue
             r = requests[req]
-            if end > min(r.num_computed_tokens - r.num_in_flight_tokens, r.num_tokens - 1):
+            if end > accepted_kv_end(r):
                 continue
             a = self.pool.active[req]
-            self.store.save(
-                self.batch,
-                req,
-                r.all_token_ids[:end],
-                self.pool.tables(a),
-                lane.next_save,
-                lane.settings,
-            )
-            lane.saving = Window(req, a.epoch, lane.next_save, end)
+            # A complete hit can include the replayed final input. Storage
+            # promotes only longer prefixes. Never rewrite an imported window.
+            restored = end == lane.coverage.backed
+            if not restored:
+                self.store.save(
+                    self.batch,
+                    req,
+                    r.all_token_ids[:end],
+                    self.pool.tables(a),
+                    lane.next_save,
+                    lane.settings,
+                )
+            lane.saving = Window(req, a.epoch, lane.next_save, end, restored=restored)
             saves.append(lane.saving)
         return tuple(saves)
 
@@ -414,33 +438,25 @@ class Controller:
                 self.checkpoints.pop(req, None)
         return meta.windows
 
-    def after_update(self, scheduler, windows):
-        for save in windows:
-            req = save.req
-            lane = self.lanes.get(req)
-            if not lane or lane.epoch != save.epoch or lane.saving != save:
-                continue
-            r = scheduler.requests[req]
-            visible = lane.coverage.commit(
-                save.start,
-                save.end,
-                min(r.num_tokens - 1, r.num_computed_tokens - r.num_in_flight_tokens),
-            )
-            if visible != save.end:
-                raise RuntimeError("A decode save exceeded the accepted prefix")
-            lane.saving = None
-            lane.next_save = lane.committed_end = save.end
-            blocks = self.coord.release_covered(req, save.epoch, visible)
-            self.advances.append((req, save.epoch, visible))
-            if blocks:
-                scheduler._free_cow_retained_blocks(blocks, r.last_sched_seq)
+    def commit_window(self, save: Window, accepted: int):
+        """Publish one matching completion. The scheduler owns the reader fence."""
+        req = save.req
+        lane = self.lanes.get(req)
+        if not lane or lane.epoch != save.epoch or lane.saving != save:
+            return []
+        if save.end > accepted or lane.coverage.backed > save.end:
+            raise RuntimeError("A decode save exceeded the accepted prefix")
+        visible = lane.coverage.commit(save.start, save.end, accepted)
+        lane.saving = None
+        lane.next_save = lane.committed_end = visible
+        blocks = self.coord.release_covered(req, save.epoch, visible)
+        self.advances.append((req, save.epoch, visible))
+        return blocks
 
     def retry(self, r):
         req = r.request_id
         self.retries.remove(req)
-        lane = self.lanes[req]
-        lane.allocated = False
-        lane.attempt = lane.coverage = None
+        self.lanes[req].detach()
         r.num_computed_tokens = 0
 
     def finish(self, r):
@@ -463,7 +479,7 @@ class Controller:
         # Never arm a second release on the send channel for that allocation.
         if lane.attempt and self.admits:
             self.admits[:] = [k for k in self.admits if k != lane.attempt]
-        if lane.allocated and self.store.io.store_async and (not lane.attempt or lane.received):
+        if lane.allocated and self.store.async_saves and (not lane.attempt or lane.received):
             self.retiring[req] = (lane.epoch, set())
         first = r.output_token_ids[0] if r.output_token_ids else None
         params = r.kv_transfer_params or {}

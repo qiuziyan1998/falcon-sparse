@@ -179,3 +179,24 @@ def test_install_check_checks_physical_role_and_addresses(monkeypatch, tmp_path,
         assert check_install.check_config(role, trial, tp_size).chunk_size == 1024
     with pytest.raises(ValueError, match="layerwise two-group"):
         check_install.check_config("decode" if role == "prefill" else "prefill", trial)
+
+
+@pytest.mark.engine
+def test_install_detects_mixed_interface_versions(monkeypatch):
+    from lmcache.integration.vllm.sparse_session import SparseSession
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm_ascend import sfa_provider
+    from vllm_ascend.core.recompute_scheduler import RecomputeScheduler
+
+    monkeypatch.syspath_prepend(str(ROOT / "tools"))
+    import check_install
+
+    check_install.check_interfaces()
+    monkeypatch.setattr(Scheduler, "release_retained_kv_blocks", None)
+    monkeypatch.delattr(SparseSession, "validate_load")
+    monkeypatch.setattr(sfa_provider, "SFA_PROVIDER_VERSION", -1)
+    monkeypatch.setattr(RecomputeScheduler, "_preemption_victim_index", lambda self, req, i: i)
+    with pytest.raises(RuntimeError) as error:
+        check_install.check_interfaces()
+    for fragment in ("release_retained_kv_blocks", "validate_load", "helps=", "SFA provider API"):
+        assert fragment in str(error.value)

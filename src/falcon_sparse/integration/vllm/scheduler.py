@@ -8,6 +8,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.request import RequestStatus
 
+from .controller import accepted_kv_end
 from .manager import FalconKVCacheManager
 
 
@@ -55,8 +56,12 @@ class FalconScheduler:
         step = scheduler_output.kv_connector_metadata
         windows = self.falcon.before_update(model_runner_output.kv_connector_output)
         results = super().update_from_output(scheduler_output, model_runner_output)
-        if windows:
-            self.falcon.after_update(self, windows)
+        for save in windows:
+            request = self.requests.get(save.req)
+            if request is not None:
+                blocks = self.falcon.commit_window(save, accepted_kv_end(request))
+                if blocks:
+                    self.release_retained_kv_blocks(request, blocks)
         if step and step.errors:
             for req, reason in step.errors:
                 for r in self.finish_requests(req, RequestStatus.FINISHED_ERROR):

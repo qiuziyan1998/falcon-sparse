@@ -23,11 +23,15 @@ def bank_numbers(g: Geometry) -> dict[str, int]:
 @dataclass(slots=True)
 class OwnerRows:
     take: np.ndarray
-    valid: np.ndarray
     seq: np.ndarray
     present: np.ndarray
     ends: np.ndarray
     inverse: np.ndarray
+
+    @property
+    def valid(self):
+        """The last sequence is padding. All earlier query rows are real."""
+        return np.arange(len(self.take)) < self.ends[-2]
 
 
 def owner_rows(owners, starts, rank, world, requests, tokens, row_ids, *, capacity=None):
@@ -54,7 +58,6 @@ def owner_rows(owners, starts, rank, world, requests, tokens, row_ids, *, capaci
         elif busiest[0] <= capacity[0] and busiest[1] <= capacity[1]:
             requests, tokens = capacity
     take = np.zeros(tokens, np.int64)
-    valid = np.zeros(tokens, np.bool_)
     seq = np.zeros(requests + 1, np.int64)
     present = np.zeros(requests + 1, np.bool_)
     ends = np.zeros(requests + 1, np.int32)
@@ -69,13 +72,13 @@ def owner_rows(owners, starts, rank, world, requests, tokens, row_ids, *, capaci
         a, b = used[owner], used[owner] + end - start
         inverse[start:end] = owner * tokens + np.arange(a, b)
         if owner == rank:
-            take[a:b], valid[a:b] = np.arange(start, end), True
+            take[a:b] = np.arange(start, end)
             seq[n], present[n], ends[n] = row, True, b
             n += 1
         used[owner] = b
     ends[n:-1] = used[rank]
     ends[-1] = tokens
-    return OwnerRows(take, valid, seq, present, ends, inverse)
+    return OwnerRows(take, seq, present, ends, inverse)
 
 
 @dataclass(slots=True)
@@ -108,7 +111,7 @@ def routing(
 ):
     """Keep model rows, engine state slots and planner lanes distinct."""
     n = len(rows)
-    width = 1 + g.options.spec_tokens
+    width = g.options.plan.target_rows
     if (
         n > requests
         or len(ids) != n

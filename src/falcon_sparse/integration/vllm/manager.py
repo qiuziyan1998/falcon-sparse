@@ -248,7 +248,7 @@ class FalconKVCacheManager(KVCacheManager):
             probe = pool.demand(offer, min(self.max_model_len, max(end, request.num_tokens)))
         waiting = request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
         watermark = self.watermark_blocks if waiting and has_scheduled_reqs else 0
-        weight = max(request.num_tokens, end) * (1 + pool.options.spec_tokens)
+        weight = max(request.num_tokens, end) * pool.options.plan.target_rows
         with pool.reserve(
             req,
             offer,

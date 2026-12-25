@@ -6,19 +6,9 @@ from collections.abc import Callable
 
 import torch
 
-from falcon_sparse.config import BLOCK, Geometry
-from falcon_sparse.core.layout import paired_bank_indexer_block_map
+from falcon_sparse.config import BLOCK, Geometry, indexer_ids
 
-
-def indexer_ids(geometry: Geometry, parents: int) -> tuple[int, ...] | None:
-    """Map logical BF16 pages to physical int8 pages, including reserved nulls."""
-    layout = geometry.layout(max(1, parents))
-    if layout.paired_indexer_banks:
-        return paired_bank_indexer_block_map(parents + 1)
-    if geometry.options.prefill and 0 < len(geometry.c8) < len(geometry.index):
-        count = (parents * geometry.slots_per_parent + 1) * layout.indexer_blocks_per_bundle
-        return tuple(range(0, count * 2, 2))
-    return None
+__all__ = ["allocate_views", "indexer_ids"]
 
 
 def allocate_views(

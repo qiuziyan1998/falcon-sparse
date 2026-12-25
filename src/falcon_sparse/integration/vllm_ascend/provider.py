@@ -9,10 +9,14 @@ from falcon_sparse.integration.vllm.options import options_for
 
 
 class Provider:
+    api_version = 1
+    # Select on the provider, never through a user-supplied import path.
+    resident_method = "falcon_sparse.backends.ascend.resident.Planner"
+    accounts_for_physical_pool = True
     cache_builder = "falcon_sparse.integration.vllm_ascend.cache.FalconCacheBuilder"
 
-    @staticmethod
-    def signature(config) -> str:
+    @classmethod
+    def signature(cls, config) -> str:
         opts = options_for(config)
         p = config.parallel_config
         transfer = config.kv_transfer_config
@@ -54,6 +58,7 @@ class Provider:
         return json.dumps(
             (
                 "falcon_sparse",
+                cls.resident_method if not opts.prefill else None,
                 opts.signature,
                 str(config.model_config.dtype),
                 config.attention_config.indexer_kv_dtype,
@@ -90,9 +95,11 @@ class Provider:
 
     @staticmethod
     def bootstrap(worker):
-        from falcon_sparse.storage.falcon_kv import bootstrap
+        if options_for(worker.vllm_config).prefill:
+            return None
+        from falcon_sparse.storage.falcon_kv import bootstrap_decoder
 
-        return bootstrap(worker)
+        return bootstrap_decoder(worker)
 
     @staticmethod
     def runner():

@@ -18,7 +18,7 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.worker.gpu import kv_connector as v2
 
 from falcon_sparse.integration.vllm.forward import ForwardConnector
-from falcon_sparse.integration.vllm.protocol import Report
+from falcon_sparse.integration.vllm.protocol import Report, Window
 from falcon_sparse.integration.vllm.translate import translate
 from falcon_sparse.storage.falcon_kv import Storage, manifest
 
@@ -81,7 +81,6 @@ def install(monkeypatch, s, rank):
     io = Recorder(rank)
 
     def connect(self, config, role, cache, worker):
-        self.io = io
         self.checkpoint = False
         self.api = object.__new__(SparseSession)
         self.api.layout = manifest(cache, worker)
@@ -113,26 +112,86 @@ def project(monkeypatch, active, global_step):
     return translate(step, worker.tables)[0]
 
 
-def test_eight_rank_park_install_and_retire(monkeypatch):
-    scheduler = create(monkeypatch, [16385], asynchronous=True)
+@pytest.mark.parametrize("rank", [0, 3])
+def test_restored_window_checks_source_identity_on_every_rank(monkeypatch, rank):
+    s = create(monkeypatch, [61440], window=1024)
+    active, io = install(monkeypatch, s, rank)
+    worker = active.kv_connector.worker
+    save = Window("req", 2, 60416, 61440, restored=True)
+    worker.step = NS(windows=(save,))
+    worker.api.finalize = lambda: None
+    io.get_completed_decode_window_saves = lambda: {}
+    original = worker.sources["req"] = object()
+    with pytest.raises(RuntimeError, match="Stale restored window"):
+        worker.finalize()
+    assert io.events == [("admit", "req", 2, 61440, 0)]
+    assert worker.saves == []
+    io.external_source = lambda *args: original
+    worker.finalize()
+    assert worker.saves == ([save] if rank == 0 else [])
+    if not rank:
+        worker.step = NS(windows=(Window("req", 2, 61440, 62464),))
+        with pytest.raises(RuntimeError, match="Unconfirmed decode window"):
+            worker.finalize()
+
+
+@pytest.mark.parametrize("field", ["epoch", "attempt", "checkpoint", "frontier"])
+def test_stale_storage_identity_fails_before_launch(monkeypatch, field):
+    scheduler = create(monkeypatch, [16385])
+    active, io = install(monkeypatch, scheduler, 0)
+    scheduler.add_request(request("cold", 16385))
+    step = scheduler.schedule()
+    (row,) = step.kv_connector_metadata.storage.requests
+    if field == "epoch":
+        row.dcp_allocation_epoch += 1
+    elif field == "attempt":
+        row.load_spec.dsa_cold_load_generation += 1
+    elif field == "checkpoint":
+        row.load_spec.checkpoint_generation = 3
+    else:
+        row.load_spec.dsa_remap_frontier -= 1
+    with pytest.raises(RuntimeError, match="Stale or missing cold import"):
+        project(monkeypatch, active, step)
+    assert not io.events and not active.kv_connector.worker.pending
+
+
+@pytest.mark.parametrize(
+    "mtp,n,frontier,pages",
+    [(False, 16385, 16384, 16), (True, 16385, 0, 0), (True, 32769, 32768, 32)],
+)
+def test_eight_rank_park_install_and_retire(monkeypatch, mtp, n, frontier, pages):
+    from vllm.distributed import kv_transfer
+
+    from falcon_sparse.integration.vllm.placement import Placement
+
+    waiting = Placement.prefer_cooperative_rpc_wait
+    monkeypatch.setattr(kv_transfer, "has_kv_transfer_group", lambda: False)
+    assert not waiting()
+    monkeypatch.setattr(kv_transfer, "has_kv_transfer_group", lambda: True)
+    scheduler = create(monkeypatch, [n], asynchronous=True, mtp=mtp)
     workers = [install(monkeypatch, scheduler, r) for r in range(8)]
     combine = KVOutputAggregator(8)
-    scheduler.add_request(request("cold", 16385))
+    scheduler.add_request(request("cold", n))
     submitted = scheduler.schedule()
     (key,) = submitted.kv_connector_metadata.loads
     outputs = []
     for active, io in workers:
+        monkeypatch.setattr(kv_transfer, "get_kv_transfer_group", lambda a=active: a.kv_connector)
+        assert not waiting()
         local = project(monkeypatch, active, submitted)
+        assert waiting()
         (row,) = local.kv_connector_metadata.storage.requests
-        assert row.indexer_slot_mapping[0].numel() == (
-            16385 if io.rank == row.dcp_indexer_owner else 0
-        )
+        target = active.kv_connector.worker.pending[key.req]
+        assert target.key == key and target.frontier == frontier
+        assert len(target.scratch) == pages
+        assert row.indexer_slot_mapping[0].numel() == (n if io.rank == row.dcp_indexer_owner else 0)
         if io.rank != 6:
             io.complete.add("cold")
             io._cold_load_coordinator.dcp_received.add(("cold", key.epoch, key.attempt))
         outputs.append(active.no_forward(local))
         assert io.events == [("start", False), ("finalize",)]
         assert not io._cold_load_coordinator.dcp_received
+        assert waiting() == (io.rank == 6)
     assert submitted.kv_connector_metadata.storage.dcp_bind_indices == [0]
     scheduler.update_from_output(submitted, combine.aggregate(pickle.loads(pickle.dumps(outputs))))
     assert not scheduler.finished_recving_kv_req_ids
@@ -143,6 +202,8 @@ def test_eight_rank_park_install_and_retire(monkeypatch):
             io.complete.add("cold")
             io._cold_load_coordinator.dcp_received.add(("cold", key.epoch, key.attempt))
         outputs.append(active.no_forward(project(monkeypatch, active, poll)))
+        monkeypatch.setattr(kv_transfer, "get_kv_transfer_group", lambda a=active: a.kv_connector)
+        assert not waiting()
     scheduler.update_from_output(poll, combine.aggregate(pickle.loads(pickle.dumps(outputs))))
     replay = scheduler.schedule()
     (new,) = replay.scheduled_new_reqs
@@ -152,11 +213,11 @@ def test_eight_rank_park_install_and_retire(monkeypatch):
         worker = active.kv_connector.worker
         row = worker.tables.rows["cold"][0]
         (view,) = local.scheduled_new_reqs
-        assert len(view.block_ids[0]) == 17
+        assert len(view.block_ids[0]) == (n + 1023) // 1024
         assert view.block_ids[0] == list(row.live)
-        assert len(view.block_ids[1]) == 129
+        assert len(view.block_ids[1]) == (n + 127) // 128
         assert any(view.block_ids[1]) == (row.owner == io.rank)
-        assert io.events[-1] == ("admit", "cold", key.epoch, 16384, key.attempt)
+        assert io.events[-1] == ("admit", "cold", key.epoch, frontier, key.attempt)
         active.pre_forward(local)
         active.post_forward(set())
     assert new.block_ids is logical

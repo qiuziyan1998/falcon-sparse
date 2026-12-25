@@ -4,7 +4,9 @@
 
 from dataclasses import dataclass
 
+from falcon_sparse.config import Options
 from falcon_sparse.core.allocator import Row, Tables
+from falcon_sparse.core.transfers import LoadKey
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +64,15 @@ class LocalTable:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class LoadTarget:
+    """Immutable local destination. Scratch never appears in canonical storage keys."""
+
+    key: LoadKey
+    frontier: int
+    scratch: Row
+
+
 class WorkerTables:
     """Physical addresses are independent of V2 request slots and batch order."""
 
@@ -76,6 +87,28 @@ class WorkerTables:
             LocalTable.apply(change, self.rank, bank, previous[bank] if previous else None)
             for bank in range(self.banks)
         )
+
+    def load_target(self, key: LoadKey, options: Options) -> LoadTarget:
+        """Resolve a cold load once, independent of model row and later table growth."""
+        rows = self.rows.get(key.req)
+        if not rows or key.epoch <= 0 or key.attempt <= 0 or rows[0].epoch != key.epoch:
+            raise RuntimeError("Stale cold-load allocation")
+        row = rows[0]
+        if not row.frontier:
+            return LoadTarget(key, 0, ())
+        plan = options.plan
+        # DCP1 aliases the protected front of the live table. DCP uses a
+        # dedicated rank-local header. Never expose rounded slack or live KV.
+        pages = (row.scratch if options.dcp > 1 else row.live)[: plan.scratch_pages]
+        if (
+            not pages
+            or len(pages) != plan.scratch_pages
+            or min(pages) <= 0
+            or len(set(pages)) != len(pages)
+            or row.frontier < plan.scratch_tokens
+        ):
+            raise RuntimeError("Incomplete scratch reservation for compact load")
+        return LoadTarget(key, row.frontier, pages)
 
     def drop(self, req: str, epoch: int) -> None:
         previous = self.rows.get(req)

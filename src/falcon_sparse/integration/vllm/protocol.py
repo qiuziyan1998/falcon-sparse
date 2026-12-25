@@ -20,6 +20,7 @@ class Window:
     epoch: int
     start: int
     end: int
+    restored: bool = False
 
 
 @dataclass(slots=True)

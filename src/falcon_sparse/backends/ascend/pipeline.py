@@ -3,12 +3,22 @@
 """A producer and its shared-index followers execute exactly one resident plan."""
 
 from dataclasses import replace
+from typing import Protocol
 
 import torch
 
 from falcon_sparse.config import TOPK
+from falcon_sparse.core.plan import layer_schedule
 
-from .resident import Planner, allocate_sorted_resident_state
+from .resident import Payload, Planner
+
+
+class ResidentMethod(Protocol):
+    """Plan one producer's logical IDs. The pipeline owns copy order and row packing."""
+
+    def allocate_state(self): ...
+
+    def run(self, state, topk, batch, *, packet=None, published=None) -> Payload: ...
 
 
 class CopyEdge:
@@ -38,44 +48,32 @@ class CopyEdge:
 class Pipeline:
     """Persistent state is keyed by producer and V2 slot+epoch, never by batch row."""
 
-    def __init__(self, g, capacity, device, rank):
+    def __init__(self, g, capacity, device, rank, method=None):
         o = g.options
         self.geometry = g
-        self.width = 1 + o.spec_tokens
-        self.planner = Planner(
+        self.width = o.plan.target_rows
+        producers = {name for name in g.main if g.sibling(name) in g.index}
+        self.steps = layer_schedule(g.main, producers, g.draft, overlap=o.dcp > 1)
+        self.rank = rank
+        factory = Planner if method is None else method
+        self.planner: ResidentMethod = factory(
             capacity, self.width, o.dcp, rank, device, free_slot_first=o.free_slot_first
         )
-        self.ordinal = {name: i for i, name in enumerate(g.main)}
-        self.states = {}
-        self.leader = {}
-        self.edges = {}
-        self.following = {}
-        current = previous = None
-        for name in g.main:
-            if g.sibling(name) in g.index:
-                current = name
-                self.states[name] = allocate_sorted_resident_state(
-                    capacity, capacity, self.width, device=device
-                )
-            elif current is None or name in g.draft:
-                raise ValueError(f"Missing producer for {name}")
-            elif o.dcp > 1:
-                self.following[previous] = name
-            self.leader[name] = current
-            previous = name
+        self.states = {name: self.planner.allocate_state() for name in g.main if name in producers}
         count = capacity * self.width
         self.ids = torch.empty((count, 1, TOPK), dtype=torch.int32, device=device)
         self.requests = torch.empty(count, dtype=torch.int32, device=device)
         self.boundary = torch.empty_like(self.requests)
         # Independent fences let each capture replay the full chain. They are
         # created outside capture and reused only after a matching join.
-        if self.following:
+        self.edges = {}
+        if len(producers) < len(g.main) and o.dcp > 1:
             stream = torch.npu.Stream(device=device)
-            self.edges = {name: CopyEdge(stream) for name in self.following.values()}
+            self.edges = {
+                s.prefetch: CopyEdge(stream) for s in self.steps.values() if s.prefetch is not None
+            }
 
     def prepare(self, layer, raw, batch, published):
-        from .ops import finish_rows, pack_queries
-
         r = batch.states.shape[0]
         ids = self.ids[: r * self.width]
         state = self.states[layer]
@@ -92,12 +90,14 @@ class Pipeline:
             if published is not None and not can_publish:
                 self._publish(raw, batch, published)
             return replace(payload, ids=payload.ids[: batch.positions.numel()])
+        from .ops import finish_rows, pack_queries
+
         if batch.owner and published is not None:
             self._publish(raw, batch, published)
         req, bounds = self.requests[: len(ids)], self.boundary[: len(ids)]
         pack_queries(raw, batch, ids, req, bounds)
         payload = self.planner.run(state, ids, replace(batch, requests=req, boundary=bounds))
-        result = finish_rows(raw, batch, payload.ids, self.planner.world, self.planner.rank)
+        result = finish_rows(raw, batch, payload.ids, self.geometry.options.dcp, self.rank)
         return replace(payload, ids=result)
 
     @staticmethod
@@ -113,16 +113,19 @@ class Pipeline:
             edge.join()
 
     def retrieve(self, layer, raw, batch, published=None):
-        if layer == self.leader[layer]:
+        step = self.steps[layer]
+        if layer == step.producer:
             batch.payload = self.prepare(layer, raw, batch, published)
             batch.producer = layer
-        if batch.producer != self.leader[layer] or batch.payload is None:
+        if batch.producer != step.producer or batch.payload is None:
             raise RuntimeError(f"Missing shared Top-K producer for {layer}")
         if layer not in self.edges:
-            batch.payload.copy_to(batch.transfers[self.ordinal[layer]])
+            batch.payload.copy_to(batch.transfers[step.ordinal])
         return batch.payload.ids
 
     def prefetch(self, layer, batch):
-        consumer = self.following.get(layer)
+        consumer = self.steps[layer].prefetch
         if consumer:
-            self.edges[consumer].launch(batch.payload, batch.transfers[self.ordinal[consumer]])
+            self.edges[consumer].launch(
+                batch.payload, batch.transfers[self.steps[consumer].ordinal]
+            )

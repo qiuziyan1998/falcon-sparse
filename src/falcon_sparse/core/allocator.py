@@ -186,8 +186,9 @@ class Pool:
             )
             if common + extra <= free[owner]:
                 load = self.work[owner] + weight - (current.weight if current else 0)
-                peak = max(load, max(self.work)) if current is None else load
-                best.append((peak, extra, owner))
+                # A long request can pin the group peak for every candidate.
+                # Minimize the owner's projected work, then pack spare pages.
+                best.append((load, extra, owner))
         return min(best)[-1] if best else None
 
     def helpful(self, req: str, candidate: str) -> bool:

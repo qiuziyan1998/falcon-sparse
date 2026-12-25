@@ -79,6 +79,9 @@ def test_mixed_lane_binding_retirement_and_capacity_change(monkeypatch):
     a.owner_lease.release("fenced")
     graph.collect({"2": b})
     assert len(events) == 1 and not released
+    # Repeating the last row order must not bypass the retirement fence.
+    with pytest.raises(RuntimeError, match="after retirement"):
+        graph.bind(4, ("1", "2"), (a, b))
     graph.bind(4, ("2",), (b,))
     graph.collect({"2": b})
     assert not released
@@ -98,7 +101,7 @@ def test_ownerless_source_rejected_before_upload(monkeypatch):
     graph = GraphSources({"key": planes}, ["key"], 1, 1024, 1024, "cpu")
     with pytest.raises(RuntimeError, match="import lease"):
         graph.bind(1, ["id"], [NS(binding_token=object(), owner_lease=None)])
-    assert not graph.buffers[0].valid_tokens.any()
+    assert not graph.view(1)[0].valid_tokens.any()
     graph.close()
 
 

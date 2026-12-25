@@ -8,6 +8,7 @@ import os
 import platform
 import sys
 from importlib.metadata import version
+from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -55,6 +56,46 @@ def check_config(role, path, tp_size=8):
     return cfg
 
 
+def check_interfaces():
+    """Detect mixed checkouts before an uncommon graph or preemption path runs."""
+    from lmcache.integration.vllm.sparse_session import SparseSession
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
+    from vllm_ascend import sfa_provider
+    from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+    from vllm_ascend.core.recompute_scheduler import RecomputeScheduler
+
+    from falcon_sparse.integration.vllm_ascend.provider import Provider
+
+    required = {
+        KVCacheManager: "_create_coordinator",
+        Scheduler: "_create_kv_cache_manager release_retained_kv_blocks",
+        CudaGraphManager: "register_full_graph_variants",
+        SparseSession: (
+            "prefill validate_load wait_layers save_layers finish_layers source "
+            "publication completed_windows has_pending_control"
+        ),
+    }
+    missing = [
+        f"{cls.__name__}.{attr}"
+        for cls, attrs in required.items()
+        for attr in attrs.split()
+        if not callable(getattr(cls, attr, None))
+    ]
+    if not hasattr(AscendSFAImpl, "gather_before_kv_on_reuse"):
+        missing.append("AscendSFAImpl.gather_before_kv_on_reuse")
+    if "input_layout" not in signature(BatchExecutionDescriptor).parameters:
+        missing.append("BatchExecutionDescriptor.input_layout")
+    select = getattr(RecomputeScheduler, "_preemption_victim_index", None)
+    if select is None or "helps" not in signature(select).parameters:
+        missing.append("RecomputeScheduler._preemption_victim_index(helps=...)")
+    if getattr(sfa_provider, "SFA_PROVIDER_VERSION", None) != Provider.api_version:
+        missing.append(f"SFA provider API {Provider.api_version}")
+    if missing:
+        raise RuntimeError("Missing or incompatible Falcon interfaces " + ", ".join(missing))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("role", choices=["prefill", "decode", "replicated", "dcp1"])
@@ -81,22 +122,12 @@ def main():
     from lmcache.integration.vllm import sparse_session
     from mooncake.store import MooncakeDistributedStore, ReplicateConfig
     from vllm.config import KVTransferConfig
-    from vllm.v1.core.kv_cache_manager import KVCacheManager
-    from vllm.v1.core.sched.scheduler import Scheduler
-    from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
-    from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
     from vllm_ascend.sfa_provider import get_sfa_provider
     from vllm_ascend.utils import bootstrap_custom_op_env, enable_custom_op
 
     from falcon_sparse.integration.vllm import connector
 
-    if not (
-        hasattr(KVCacheManager, "_create_coordinator")
-        and hasattr(Scheduler, "_create_kv_cache_manager")
-        and hasattr(CudaGraphManager, "register_full_graph_variants")
-        and hasattr(AscendSFAImpl, "gather_before_kv_on_reuse")
-    ):
-        raise RuntimeError("The active vLLM/Ascend checkout lacks Falcon integration hooks")
+    check_interfaces()
     transfer = KVTransferConfig(
         kv_connector="FalconPrefillConnector" if name == "prefill" else "FalconDecodeConnector",
         kv_connector_module_path=connector.__name__,

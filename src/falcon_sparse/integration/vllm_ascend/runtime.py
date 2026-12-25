@@ -8,8 +8,7 @@ from dataclasses import replace
 import numpy as np
 import torch
 
-from falcon_sparse.backends.ascend.memory import indexer_ids
-from falcon_sparse.config import BLOCK
+from falcon_sparse.config import BLOCK, indexer_ids
 from falcon_sparse.runtime.staging import Staging
 
 
@@ -23,7 +22,7 @@ def slot_ids(table, rows, positions):
 
 
 class Runtime:
-    def __init__(self, g, max_seq, max_reqs, max_tokens, rank, device):
+    def __init__(self, g, max_seq, max_reqs, max_tokens, rank, device, *, method=None):
         self.g = g
         self.rank = rank
         self.device = device
@@ -33,7 +32,7 @@ class Runtime:
         if not g.options.prefill:
             from falcon_sparse.backends.ascend.pipeline import Pipeline
 
-            self.pipeline = Pipeline(g, self.staging.capacity, device, rank)
+            self.pipeline = Pipeline(g, self.staging.capacity, device, rank, method)
         self._fixed = {}
         self.worker = None
         self.graph = None
@@ -87,17 +86,25 @@ class Runtime:
         n, t = len(main.seq_lens), main.num_input_tokens
         inputs, self.inputs = self.inputs, None
         stage = self.staging
-        batch = stage.stage(n, t, inputs, self.worker)
+        if inputs is None:
+            batch = stage.stage(n, t)
+        else:
+            # Resolve V2's final row order exactly once. Staging only sees
+            # stable slots, query offsets and worker-local physical tables.
+            ids = tuple(inputs.req_ids[: inputs.num_reqs])
+            slots = tuple(inputs.idx_mapping_np[: len(ids)])
+            starts = tuple(inputs.query_start_loc_np[: len(ids) + 1])
+            rows = tuple(self.worker.tables.rows[req] for req in ids)
+            batch = stage.stage(n, t, ids, slots, starts, rows, self.rank)
         if batch is not None:
             batch.positions = main.positions
             if inputs is None:
                 batch.transfers = self.graph.view(n)
             else:
-                ids = inputs.req_ids[: inputs.num_reqs]
                 sources = tuple(self.worker.sources.get(req) for req in ids)
                 if any(
-                    self.worker.tables.rows[req][0].frontier and source is None
-                    for req, source in zip(ids, sources, strict=True)
+                    row[0].frontier and source is None
+                    for row, source in zip(rows, sources, strict=True)
                 ):
                     raise RuntimeError("A compact row reached attention before source admission")
                 batch.transfers = self.graph.bind(n, ids, sources)

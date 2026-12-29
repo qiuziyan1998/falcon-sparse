@@ -61,8 +61,9 @@ Leave the stock Ascend sparse offload setting and HiSparse disabled.
   fixes the factor. Omitting it or setting `1` keeps the original layout.
   Drain and restart D to change it. P and the stored KV format stay unchanged.
   With the [four-host launch template](examples/ansible/templates/run_falcon.sh),
-  add `-e indexer_bundle_factor=auto` to the Ansible start command. Use the
-  matching playbook and role YAMLs from the deployment release.
+  add `-e indexer_bundle_factor=auto` to the Ansible `--tags sync` or
+  `--tags configure` command. Run `--tags start` after the template is rendered.
+  Use the matching playbook and role YAMLs from the deployment release.
 * The optional DCP resident policy uses unallocated slots before evicting
   previously selected tokens. Set `"free_slot_first":true` inside D's
   `kv_connector_extra_config` to opt in. The default is false. Keep it the

@@ -20,12 +20,12 @@ http_base={{ service_port | int }}
 master_ip={{ master_ip | quote }}
 proxy_ip={{ proxy_ip | quote }}
 
-# 61,440 input + 4,096 output. Raise only after measuring the new per-rank pool.
-max_len={{ max_model_len | default(65536) | int }}
+# Shared prompt + generation limit for both roles and the proxy.
+max_len={{ max_model_len | default(1048576) | int }}
 p_seqs=4
 p_tokens={{ prefill_token_budget | default(16384) | int }}
-# Four 64K requests need about 1.8 GiB of bank storage per NPU. Leave room
-# for saves in flight and the MoE workspace when all four DP ranks are busy.
+# The four banks and MTP lane fit one full 1M GLM-5.3 prompt per P instance.
+# Shorter requests can share the pool up to p_seqs.
 p_kv_gib={{ prefill_kv_cache_gib | default(8) | int }}
 d_seqs=12
 d_tokens={{ decode_token_budget | default(256) | int }}
@@ -176,9 +176,7 @@ serve_rank() {
           "kv_connector_module_path":"falcon_sparse.integration.vllm.connector",
           "kv_load_failure_policy":"fail","engine_id":"'"$instance"'",
           "kv_connector_extra_config":{"indexer_layout":"request","require_prefix":true,
-{% if indexer_bundle_factor is defined %}
-          "indexer_bundle_factor":{{ indexer_bundle_factor | to_json }},
-{% endif %}
+          "indexer_bundle_factor":{{ '"auto"' if indexer_bundle_factor | default('auto') == 'auto' else indexer_bundle_factor | int }},
           "free_slot_first":{{ free_slot_first | default(false) | bool | lower }}}}'
         opts=(--max-num-seqs "$d_seqs" --max-num-batched-tokens "$d_tokens"
               --additional-config '{"scheduler_config":{"recompute_scheduler_enable":true}}'
@@ -194,6 +192,7 @@ serve_rank() {
     # Each HTTP backend runs one externally balanced DP rank. EP spans TP x DP in its own role.
     local -a cmd=(vllm serve "$model"
         --host "$local_ip" --port "$port" --served-model-name "$served"
+        --disable-access-log-for-endpoints /metrics
         --tensor-parallel-size "$tp" --decode-context-parallel-size "$dcp"
         --data-parallel-size "$dp" --data-parallel-size-local 1 --data-parallel-rank "$rank"
         --data-parallel-address "$primary" --data-parallel-rpc-port "$rpc_port"
@@ -233,6 +232,7 @@ proxy() {
         --disable-metrics-polling --disable-tokenizer-analysis --log-level INFO \
         --context-length-margin 1 --enable-remote-lmcache-store --enable-prefix-affinity-routing \
         --decoder-route-policy {{ decoder_route_policy | default('global') | quote }} --decoder-route-capacity "$d_seqs" \
+        --decoder-route-poll-seconds 5 --decoder-route-max-age 8 \
         --backend-request-timeout 6000 --decoder-read-timeout 6000 --request-count-slack 0
 }
 {% endif %}

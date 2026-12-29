@@ -1,0 +1,54 @@
+# Falcon-KV 0.34 • TP4 prefiller, two independent instances per host.
+# max_local_cpu_size is GiB per TP instance. global_segment_size is bytes per instance.
+chunk_size: 1024
+local_cpu: true
+max_local_cpu_size: {{ (lmcache_host_gib | int) // (local_instances | int) }}  # /dev/shm with THP
+use_layerwise: true
+enable_sparse_attention: true
+dsa_two_groups: true
+save_unfull_chunk: true
+save_full_chunk_in_decode: false
+save_decode_cache: false
+py_enable_gc: false
+internal_api_server_enabled: false
+
+# A private slab per DP rank, shared within its TP group.
+enable_shared_cpu_cache: true
+shared_cpu_cache_strict: true
+shared_cpu_cache_passive_writable: true
+shared_cpu_cache_numa_policy: first_touch
+lookup_timeout_ms: 30000
+blocking_timeout_secs: 120
+experimental_sampled_layerwise_lookup: false
+pin_timeout_sec: 2700
+store_async: true
+store_async_max_queue_size: 2
+
+# Identical canonical page keys on TP4 and TP2. Only the rank-zero writer publishes.
+pd_role: sender
+enable_remote_lmcache_store: true
+remote_url: "mooncakestore://{{ master_ip }}:58888/"
+dsa_group1_load_mode: persistent_direct_hbm
+remote_fill_max_bytes_per_request: 103079215104
+remote_fill_max_reserved_bytes: 103079215104
+remote_fill_max_inflight_bytes: {{ 8589934592 // (local_instances | int) }}  # 8 GiB per host
+remote_fill_max_inflight_windows_per_request: 2
+remote_fill_direct_worker_count: 4
+remote_fill_max_native_operations: 2
+
+extra_config:
+  use_exists_async: true
+  save_chunk_meta: false
+  local_hostname: "{{ local_ip }}"
+  metadata_server: "P2PHANDSHAKE"
+  protocol: ascend
+  global_segment_size: {{ (mooncake_host_gib | int) * 1073741824 // (local_instances | int) }}  # HugeTLB bytes per instance
+  master_server_address: "{{ master_ip }}:58888"
+  local_buffer_size: 0
+  mooncake_prefer_local_alloc: true
+  use_ascend_direct: true
+  save_only_first_rank: true
+  transfer_timeout: 120
+  mooncake_page_first_multi_buffer: true
+  mooncake_layer_merged_page_objects: true
+  mooncake_dsa_raw_token_dims: {0: 576, 1: 128}

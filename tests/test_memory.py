@@ -78,3 +78,61 @@ def test_every_g1_parent_aliases_only_its_own_g0(precision):
             for x in (k, pe):
                 changed = x.view(torch.uint8).flatten(1).any(dim=1).nonzero().flatten().tolist()
                 assert changed == expected
+
+
+@pytest.mark.parametrize(
+    "precision,factor,expected",
+    [("int8", "auto", 4), ("bf16", "auto", 4), ("mixed", "auto", 2), ("int8", 2, 2)],
+)
+def test_grouped_decoder_planes(precision, factor, expected):
+    g = replace(geometry(precision=precision, factor=factor), alignment=2 << 20)
+    assert g.factor == expected
+    parents = g.slot_quantum - 1
+    layout = g.layout(parents)
+    base = geometry(precision=precision).layout((parents + 1) * expected - 1)
+    ids = indexer_ids(g, parents)
+    sizes = []
+
+    def allocate(n):
+        sizes.append(n)
+        return torch.empty(n, dtype=torch.uint8)
+
+    views = allocate_views(g, parents, "cpu", allocate)
+    assert sum(sizes) == g.bytes_required(parents)
+    assert g.bytes_required(1) == sum(sizes)
+    assert g.capacity(sum(sizes)) == parents and g.capacity(sum(sizes) - 1) == 0
+    with pytest.raises(ValueError, match="aligned slot count"):
+        allocate_views(g, parents - 1, "cpu")
+    for invalid in (0, (parents + 1) * layout.nope_pages_per_bundle, layout.row_count(INDEX)):
+        with pytest.raises(ValueError):
+            layout.bundle_id_for_block(INDEX, invalid)
+    assert tuple(views) == g.main + g.index
+    assert all(row[0].data_ptr() % g.alignment == 0 for row in views.values())
+    assert all(x.is_contiguous() for row in views.values() for x in row)
+    # Keep one G0 parent live in every layer while filling every other parent with G1.
+    live = list(layout.block_ids_for_bundle(LATENT, 1))
+    for i, name in enumerate(g.main):
+        for plane in views[name]:
+            plane[live] = i + 1
+    for p in range(2, parents + 1):
+        pages = layout.block_ids_for_bundle(INDEX, p)
+        assert pages == tuple(
+            page
+            for j in range(expected)
+            for page in base.block_ids_for_bundle(INDEX, p + j * (parents + 1))
+        )
+        assert all(layout.bundle_id_for_block(INDEX, page) == p for page in pages)
+        for name in g.index:
+            dest = [ids[i] for i in pages] if ids and name in g.c8 else list(pages)
+            for plane in views[name]:
+                assert len(plane) == layout.row_count(INDEX)
+                plane[dest] = p
+    for i, name in enumerate(g.main):
+        for plane in views[name]:
+            assert not plane[: len(live)].count_nonzero()
+            assert (plane[live] == i + 1).all()
+    for p in range(2, parents + 1):
+        pages = layout.block_ids_for_bundle(INDEX, p)
+        for name in g.index:
+            dest = [ids[i] for i in pages] if ids and name in g.c8 else list(pages)
+            assert all((plane[dest] == p).all() for plane in views[name])

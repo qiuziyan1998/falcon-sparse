@@ -12,7 +12,8 @@ import gc
 import json
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import product
 from types import SimpleNamespace as NS
 
 import numpy as np
@@ -90,7 +91,7 @@ def source_for(req, histories, allocator, owners, device, retired):
 
 
 class Case:
-    def __init__(self, args, world, rank, layout, device, allocator, owners):
+    def __init__(self, args, world, rank, layout, device, allocator, owners, factor=1):
         self.rank, self.world, self.device = rank, world, device
         self.n, self.h, self.width = args.requests, args.history, args.rows
         self.t = self.width * self.n
@@ -101,11 +102,20 @@ class Case:
             names,
             (key,),
             frozenset([key]),
+            alignment=2 << 20 if getattr(args, "compare_bundles", False) else 0,
         )
         end = self.h + self.width
+        index_pages = self.g.layout(1).indexer_blocks_per_bundle
         parents = self.n * (
-            self.g.options.scratch + ceil_div(end, BLOCK * world) + ceil_div(end, 9 * BLOCK) + 2
+            self.g.options.scratch
+            + ceil_div(end, BLOCK * world)
+            + ceil_div(end, index_pages * BLOCK)
+            + 2
         )
+        if factor != 1:
+            budget = self.g.bytes_required(parents)
+            self.g = replace(self.g, options=replace(self.g.options, indexer_bundle_factor=factor))
+            parents = self.g.capacity(budget)
         pool = Pool(self.g, parents)
         self.caches = allocate_views(self.g, parents, device)
         self.runtime = Runtime(self.g, end, self.n, self.t, rank, device)
@@ -165,7 +175,7 @@ class Case:
                 pages = torch.tensor(row.index, device=device, dtype=torch.long)
                 for plane, values in zip(self.caches[key], (keys, scales), strict=True):
                     plane.index_copy_(0, pages, values.to(device))
-        self.payload_bytes = self.g.payload_bytes(parents)
+        self.reserved_bytes = self.g.bytes_required(parents)
         self.usage = pool.usage
         self.ends = torch.arange(
             self.width, self.t + 1, self.width, device=device, dtype=torch.int32
@@ -385,7 +395,7 @@ class Case:
 
 
 @torch.inference_mode()
-def run_case(args, world, rank, layout, device):
+def run_case(args, world, rank, layout, device, factor=1):
     from lmcache.v1.memory_management import PinMemoryAllocator
 
     size = args.history * DIM * 2 * args.layers * args.requests
@@ -393,7 +403,7 @@ def run_case(args, world, rank, layout, device):
     owners = []
     case = graph = output = None
     try:
-        case = Case(args, world, rank, layout, device, allocator, owners)
+        case = Case(args, world, rank, layout, device, allocator, owners, factor)
         captured = case.states
         packet = case.empty_shard_packet()
         if packet is not None:
@@ -440,6 +450,7 @@ def run_case(args, world, rank, layout, device):
         return patterns, dict(
             status="passed",
             layout=layout,
+            indexer_bundle_factor=case.g.factor,
             free_slot_first=args.free_slot_first,
             indexer_rows_per_rank=len(case.batch.owner.take) if case.batch.owner else case.t,
             requests=args.requests,
@@ -449,7 +460,7 @@ def run_case(args, world, rank, layout, device):
             history=args.history,
             world=world,
             occupied_fraction=case.usage,
-            reserved_bytes_per_rank=case.payload_bytes,
+            reserved_bytes_per_rank=case.reserved_bytes,
             mode="eager" if args.eager else "graph",
             slowest_rank_us_per_group=elapsed.item(),
         )
@@ -493,6 +504,11 @@ def main():
     parser.add_argument("--owner-packet", choices=["auto", "full"], default="auto")
     parser.add_argument("--free-slot-first", action="store_true")
     parser.add_argument(
+        "--compare-bundles",
+        action="store_true",
+        help="Check identical Top-K and attention results for legacy and grouped C8 storage.",
+    )
+    parser.add_argument(
         "--allow-reordered-topk",
         action="store_true",
         help="Allow only within-row permutations with exactly equal attention outputs.",
@@ -535,13 +551,15 @@ def main():
         )
         baseline = None
         results = []
-        for layout in layouts:
-            values, report = run_case(args, world, rank, layout, device)
+        factors = (1, "auto") if args.compare_bundles else (1,)
+        for layout, factor in product(layouts, factors):
+            values, report = run_case(args, world, rank, layout, device, factor)
             if baseline is not None:
                 report["topk_order_differences"] = compare_layouts(
                     values, baseline, allow_reordered=args.allow_reordered_topk
                 )
-            baseline = values
+            else:
+                baseline = values
             results.append(report)
         if world > 1:
             dist.barrier()

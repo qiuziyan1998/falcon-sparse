@@ -9,7 +9,7 @@ from typing import Any
 
 from vllm.logger import init_logger
 
-from falcon_sparse.core.policy import Coverage, Offer, Rejected, admit
+from falcon_sparse.core.policy import Coverage, Offer, Rejected, admit, ceil_div
 from falcon_sparse.core.transfers import LoadKey, Pending
 from falcon_sparse.storage.falcon_kv import request_config
 
@@ -73,6 +73,7 @@ class Controller:
     def bind(self, manager):
         self.coord = manager.coordinator
         self.pool = self.coord.pool
+        self.promotion_end = manager.promotion_end
         self.resident = self.store.resident_geometry(
             self.pool.layout.latent_blocks_per_bundle, manager.max_model_len
         )
@@ -165,6 +166,18 @@ class Controller:
                 )
             ),
         )
+        if self.options.require_prefix and offer.reusable < r.num_tokens - 1:
+            # A checkpoint can leave more than one token to replay. Reject
+            # only if even an empty pool cannot fit that tail on its owner.
+            need = self.pool.demand(offer, self.promotion_end(r, offer))
+            cost = self.pool.cost(req, need)
+            required = cost.common + ceil_div(
+                cost.index_pages, self.pool.layout.indexer_blocks_per_bundle
+            )
+            if required > self.pool.capacity:
+                raise Rejected(
+                    f"checkpoint replay needs {required} KV bundles, capacity {self.pool.capacity}"
+                )
         self.coord.offers[req] = offer
         return offer
 

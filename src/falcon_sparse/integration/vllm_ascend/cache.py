@@ -24,7 +24,13 @@ logger = logging.getLogger(f"vllm.{__name__}")
 
 
 def bytes_per_parent(g: Geometry) -> int:
-    return g.slots_per_parent * sum(size for _, size in g.backing())
+    return g.slots_per_parent * g.payload_bytes(0)
+
+
+def _index_parents(g: Geometry, n: int) -> int:
+    # A single sequence has to fit entirely on one rank.
+    count = ceil_div(n, BLOCK * g.layout(1).indexer_blocks_per_bundle)
+    return ceil_div(count * g.lanes, g.slots_per_parent) if g.options.prefill else count
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -37,16 +43,24 @@ class MainSpec(AscendMLAAttentionSpec):
         g = self.geometry
         n = vllm_config.model_config.max_model_len
         layout = g.layout(1)
-        main = ceil_div(n, BLOCK * g.options.dcp * layout.latent_blocks_per_bundle)
+        bundle = layout.latent_blocks_per_bundle
+        main = ceil_div(n, BLOCK * g.options.dcp * bundle)
         if g.options.prefill:
             main = ceil_div(g.lanes * main, g.slots_per_parent)
-        elif g.options.dcp > 1 and n > g.options.plan.scratch_tokens:
-            # Full hits retain the parent containing the last restored token.
-            # Its replay (or MTP lookahead) can cross into the next parent.
-            main = max(main, ceil_div(g.options.scratch, layout.latent_blocks_per_bundle) + 2)
-        # Core has already removed one physical parent for its null block.
-        extra = ceil_div(g.bytes_required(0), bytes_per_parent(g)) - 1
-        return (main + extra) * self.page_size_bytes
+        elif n > g.options.plan.scratch_tokens:
+            # A verified prefix needs scratch, the last restored parent and
+            # possibly its successor for last-token replay and draft lookahead.
+            compact = g.options.plan.reserved_pages(bundle) // bundle + 2
+            if g.options.dcp == 1:
+                compact = min(main, compact)  # Scratch aliases the leading live pages.
+            # Short resident loads fit inside scratch. Only a permissive
+            # decoder can admit a long prompt for dense local prefill.
+            main = compact if g.options.require_prefix else max(main, compact)
+        # Round both groups together. Core charges the null block and
+        # IndexSpec charges the indexer's share of the same physical pool.
+        index = _index_parents(g, n)
+        total = ceil_div(g.bytes_required(main + index), bytes_per_parent(g))
+        return (total - 1 - index) * self.page_size_bytes
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -54,13 +68,8 @@ class IndexSpec(AscendSFAIndexerCacheSpec):
     geometry: Geometry
 
     def max_memory_usage_bytes(self, vllm_config) -> int:
-        g = self.geometry
         n = vllm_config.model_config.max_model_len
-        # A single sequence has to fit entirely on one rank.
-        count = ceil_div(n, BLOCK * g.layout(1).indexer_blocks_per_bundle)
-        if g.options.prefill:
-            count = ceil_div(count * g.lanes, g.slots_per_parent)
-        return count * self.page_size_bytes
+        return _index_parents(self.geometry, n) * self.page_size_bytes
 
 
 @dataclass(kw_only=True)
@@ -73,9 +82,16 @@ class FalconCacheConfig(KVCacheConfig):
 
     def log_capacity(self) -> None:
         g = self.geometry
+        details = ""
+        if g.options.indexer_bundle_factor != 1:
+            layout = g.layout(1)
+            details = (
+                f" indexer_bundle_factor={g.factor} latent_pages={layout.latent_blocks_per_bundle}"
+                f" indexer_pages={layout.indexer_blocks_per_bundle}"
+            )
         logger.info(
             "Falcon KV %s: DCP=%d parents=%d usable=%d bytes_per_parent=%d "
-            "main_layers=%d indexers=%d c8=%d banks=%d",
+            "main_layers=%d indexers=%d c8=%d banks=%d%s",
             g.options.role,
             g.options.dcp,
             self.num_blocks,
@@ -85,6 +101,7 @@ class FalconCacheConfig(KVCacheConfig):
             len(g.index),
             len(g.c8),
             g.options.banks,
+            details,
         )
 
 

@@ -11,7 +11,7 @@ from falcon_sparse.core.allocator import Pool
 from falcon_sparse.core.policy import MISS, Mode, Rejected, admit
 
 
-def geometry(dcp=8, precision="mixed", owner=True, p=False):
+def geometry(dcp=8, precision="mixed", owner=True, p=False, factor=1):
     names = tuple(f"model.layers.{i}.self_attn.attn" for i in range(8))
     index = tuple(Geometry.sibling(name) for name in names[::4])
     c8 = frozenset({"mixed": index[1:], "bf16": (), "int8": index}[precision])
@@ -21,6 +21,7 @@ def geometry(dcp=8, precision="mixed", owner=True, p=False):
         1,
         "request" if owner else "replicated",
         banks=4 if p else 1,
+        indexer_bundle_factor=factor,
     )
     return Geometry(options, names, index, c8)
 
@@ -52,6 +53,54 @@ def test_sizing_rounds_down_after_null_slot_alignment_and_sidecars(options):
     size = g.bytes_required(17)
     assert g.capacity(size) == 17
     assert g.capacity(size - 1) == 16
+
+
+def test_grouping_policy_is_decoder_only_and_never_overcommits_regions():
+    for bad in (0, -1, True, 2.5, "2", 3):
+        with pytest.raises(ValueError, match="indexer_bundle_factor"):
+            geometry(factor=bad)
+    with pytest.raises(ValueError, match="decoder"):
+        geometry(1, owner=False, p=True, factor="auto")
+    base = geometry()
+    grouped = geometry(factor="auto")
+    assert base.options.signature != grouped.options.signature
+    # One BF16 plus one INT8 needs three regions. Two main layers
+    # can only use the original layout with separate BF16 backing.
+    dense = replace(grouped, main=grouped.main[::4])
+    assert dense.factor == 1
+    assert dense.backing() == replace(base, main=dense.main).backing()
+
+
+@pytest.mark.parametrize("layers,c8,bf16,factor", [(79, 21, 1, 3), (79, 14, 8, 2), (60, 5, 5, 4)])
+def test_mixed_packing_depends_on_physical_precision_and_draft(layers, c8, bf16, factor):
+    names = tuple(f"layers.{i}.attn" for i in range(layers))
+    keys = tuple(Geometry.sibling(n) for n in names[: c8 + bf16 - 1] + names[-1:])
+    opts = Options("decode", 2, 1, "request", indexer_bundle_factor="auto")
+    g = Geometry(opts, names, keys, frozenset(keys[:c8]), frozenset((names[-1], keys[-1])))
+    assert g.factor == factor and g.layout(1).indexer_blocks_per_bundle == 18 * factor
+    assert len(g.backing()) == layers + len(keys) - factor * (c8 + 2 * bf16)
+    assert g.payload_bytes(0) == layers * 294912 + c8 * factor * 18 * 256
+
+
+def test_grouped_parent_growth_retains_shared_pages_until_last_reader():
+    pool = Pool(geometry(2, owner=False, factor="auto"), 128)
+    q = pool.layout.indexer_blocks_per_bundle
+    add(pool, "a", (q - 1) * 128)
+    assert pool.holes == [1]
+    b = add(pool, "b", 128)
+    assert pool.holes == [0]
+    add(pool, "a", q * 128)
+    assert pool.holes == [q - 1]
+    handles = tuple(pool.active["b"].handles())
+    pool.retain(handles)
+    free(pool, "b")
+    free(pool, "a")
+    assert pool.holes == [q - 1]
+    c = add(pool, "c", (q - 1) * 128)
+    assert pool.holes == [0] and set(b.index[0]).isdisjoint(c.index[0])
+    pool.release(handles)
+    free(pool, "c")
+    assert not pool.usage and pool.holes == [0]
 
 
 def test_final_token_and_checkpoint_bounds():
@@ -117,8 +166,9 @@ def test_long_request_does_not_concentrate_short_requests_on_one_owner(world):
     assert not any(pool.work) and pool.usage == 0
 
 
-def test_rollback_on_partial_growth_and_release_after_detach():
-    pool = Pool(geometry(), 256)
+@pytest.mark.parametrize("factor", [1, "auto"])
+def test_rollback_on_partial_growth_and_release_after_detach(factor):
+    pool = Pool(geometry(factor=factor), 256)
     t = add(pool, "r", 8192)
     before = (pool.free, pool.work.copy(), pool.holes.copy(), pool.pages.copy())
     with pytest.raises(RuntimeError, match="simulated"):
@@ -172,8 +222,9 @@ def test_four_banks_distinct_and_persistent_draft():
     "world,owner,precision",
     [(1, False, "mixed"), (4, False, "bf16"), (4, True, "int8"), (8, True, "mixed")],
 )
-def test_randomized_reclamation_and_column_reuse(world, owner, precision):
-    g = geometry(world, precision, owner)
+@pytest.mark.parametrize("factor", [1, "auto"])
+def test_randomized_reclamation_and_column_reuse(world, owner, precision, factor):
+    g = geometry(world, precision, owner, factor=factor)
     pool = Pool(g, 160)
     rnd = random.Random(12)
     n = 0

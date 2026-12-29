@@ -109,18 +109,24 @@ def test_external_discovery_and_failure_path(monkeypatch):
     assert get_sfa_provider(engine) is None
 
 
-@pytest.mark.parametrize(("p", "uniform"), [(False, False), (True, False), (True, True)])
-def test_register_worker_views_and_wire_geometry(monkeypatch, p, uniform):
+@pytest.mark.parametrize(
+    "p,uniform,factor",
+    [(False, False, 1), (False, False, "auto"), (True, False, 1), (True, True, 1)],
+)
+def test_register_worker_views_and_wire_geometry(monkeypatch, p, uniform, factor):
     from lmcache import c_ops
     from lmcache.integration.vllm import utils
     from lmcache.v1 import dcp_write_group
+    from test_manager import cache
     from vllm.distributed import parallel_state
 
     from falcon_sparse.backends.ascend.memory import allocate_views
     from falcon_sparse.storage.falcon_kv import Storage
 
     config = config_file(p)
-    engine, memory = configured(p)
+    engine, _ = configured(p)
+    engine.kv_transfer_config.kv_connector_extra_config["indexer_bundle_factor"] = factor
+    memory = cache(engine, parents=10 if factor == 1 else 32)
     activate(engine)
     monkeypatch.setattr(adapter, "lmcache_get_or_create_config", lambda: config)
     for name in ("layerwise_prefill_dma_copy", "dense_mla_dsa_group_direct_kv_transfer_prepared"):
@@ -153,7 +159,6 @@ def test_register_worker_views_and_wire_geometry(monkeypatch, p, uniform):
         )
 
     monkeypatch.setattr(VllmServiceFactory, "get_or_create_lmcache_engine", offline_engine)
-    memory.num_blocks = 10
     if uniform:
         from dataclasses import replace
 
@@ -179,8 +184,8 @@ def test_register_worker_views_and_wire_geometry(monkeypatch, p, uniform):
         assert len(io._sparse_destination_binding) == 8
 
 
-@pytest.mark.parametrize("p", [True, False])
-def test_engine_planning_converges_at_the_smallest_rank(monkeypatch, p):
+@pytest.mark.parametrize("p,factor", [(True, 1), (False, 1), (False, "auto")])
+def test_engine_planning_converges_at_the_smallest_rank(monkeypatch, p, factor):
     from test_manager import specs_for
     from vllm.utils.import_utils import resolve_obj_by_qualname
     from vllm.v1.core import kv_cache_planning as planning
@@ -190,6 +195,7 @@ def test_engine_planning_converges_at_the_smallest_rank(monkeypatch, p):
     from falcon_sparse.core.policy import admit
 
     engine, _ = configured(p)
+    engine.kv_transfer_config.kv_connector_extra_config["indexer_bundle_factor"] = factor
     engine.model_config.original_max_model_len = engine.model_config.max_model_len
     provider = activate(engine)
     builder = resolve_obj_by_qualname(provider.cache_builder)()
@@ -215,6 +221,51 @@ def test_engine_planning_converges_at_the_smallest_rank(monkeypatch, p):
     engine.cache_config.num_gpu_blocks_override = 2
     with pytest.raises(ValueError):
         planning.get_kv_cache_configs(engine, specs, budgets, groups)
+
+
+@pytest.mark.parametrize("dcp", [1, 2])
+@pytest.mark.parametrize("factor,usable", [(1, 474), ("auto", 175)])
+def test_million_token_decoder_budget_requires_verified_prefix(monkeypatch, dcp, factor, usable):
+    from test_manager import specs_for
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+    from vllm.v1.core import kv_cache_planning as planning
+
+    from falcon_sparse.integration.vllm_ascend.cache import bytes_per_parent
+
+    engine, _ = configured()
+    pc = engine.parallel_config
+    pc.tensor_parallel_size = pc.world_size = 2
+    pc.decode_context_parallel_size = engine.dcp = dcp
+    engine.speculative_config.draft_decode_context_parallel_size = dcp
+    extra = engine.kv_transfer_config.kv_connector_extra_config
+    extra["indexer_layout"] = "request" if dcp > 1 else "replicated"
+    extra["indexer_bundle_factor"] = factor
+    model = engine.model_config
+    model.original_max_model_len = model.max_model_len = 1 << 20
+    builder = resolve_obj_by_qualname(activate(engine).cache_builder)()
+    monkeypatch.setattr(planning, "get_kv_cache_config_builder", lambda _: builder)
+    specs = [specs_for(engine, 79, draft=True) for _ in range(2)]
+
+    def plan(budget):
+        groups = planning.get_global_kv_cache_groups(engine, specs)
+        return planning.get_kv_cache_configs(engine, specs, [20 << 30, budget], groups)[0]
+
+    with pytest.raises(ValueError, match="max seq len"):
+        plan(20 << 30)
+    extra["require_prefix"] = True
+    config = plan(12 << 30)
+    # 16 scratch + 2 live + 456 or 152 indexer parents. Grouping also
+    # rounds the total including the null slot to a multiple of eight.
+    g = config.geometry
+    assert g.factor == (3 if factor == "auto" else 1)
+    stride = bytes_per_parent(g)
+    minimum = ((g.bytes_required(usable) + stride - 1) // stride) * stride
+    assert plan(minimum).usable_parents == usable
+    with pytest.raises(ValueError, match="max seq len"):
+        plan(minimum - 1)
+    main, index = config.kv_cache_groups
+    assert main.kv_cache_spec.max_num_blocks_per_req(engine, model.max_model_len) == 8192 // dcp
+    assert index.kv_cache_spec.max_num_blocks_per_req(engine, model.max_model_len) == 8192
 
 
 def test_shared_transport_adopts_cpu_and_registers_only_outer_hbm_views(monkeypatch):

@@ -53,6 +53,16 @@ Leave the stock Ascend sparse offload setting and HiSparse disabled.
   the original full capacity for skewed placements. This costs extra startup
   time and graph memory. The runtime selects the shape from the worker's
   final row order. No rank skips an indexer collective.
+* To pack more G1 pages into each shared HBM allocation, add
+  `"indexer_bundle_factor": "auto"` to **D's** `kv_connector_extra_config`.
+  The [grouped layout](docs/layer-grouped-bundles.md) uses the actual BF16
+  and INT8 layer counts, including MTP. The decoder logs the effective
+  factor and pages per parent at startup. A supported positive integer
+  fixes the factor. Omitting it or setting `1` keeps the original layout.
+  Drain and restart D to change it. P and the stored KV format stay unchanged.
+  With the [four-host launch template](examples/ansible/templates/run_falcon.sh),
+  add `-e indexer_bundle_factor=auto` to the Ansible start command. Use the
+  matching playbook and role YAMLs from the deployment release.
 * The optional DCP resident policy uses unallocated slots before evicting
   previously selected tokens. Set `"free_slot_first":true` inside D's
   `kv_connector_extra_config` to opt in. The default is false. Keep it the
@@ -67,6 +77,11 @@ Leave the stock Ascend sparse offload setting and HiSparse disabled.
   at least its first N−1 positions verified. A zero hit fails. A preempted
   request must meet the original sealed checkpoint end. D replays the last
   input token. Never append P's first sampled output to D's prompt in this test.
+* Set `"require_prefix": true` in D's `kv_connector_extra_config` for compact
+  startup sizing. The planner budgets the full index on its owner, scratch
+  and up to two live latent bundles for replay. Generated KV grows on demand.
+  Setting strict admission only in LMCache leaves the dense startup budget
+  in place because the engine sizes the pool before opening storage.
 
 ## Build on each target
 
@@ -190,6 +205,8 @@ probe 1 --requests 1 --rows 1 --layout replicated --eager
 probe 8 --requests 2 --rows 2 --history 8195 --eager
 probe 8 --requests 8 --rows 2 --history 61440 --layout request
 probe 8 --requests 8 --rows 2 --history 61440 --layout request --owner-packet full
+# Compare legacy and grouped C8 storage under both indexer placements.
+probe 2 --requests 3 --rows 2 --history 16385 --compare-bundles
 # Only needed for the optional DCP slot policy
 probe 8 --requests 8 --rows 2 --history 61440 --free-slot-first
 for batch in 1 2 4 8; do

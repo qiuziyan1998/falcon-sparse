@@ -77,6 +77,7 @@ class DSASharedBlockLayout:
     indexer_scale_layer_count: int | None = None
     paired_indexer_banks: bool = False
     backing_alignment_bytes: int = 0
+    indexer_factor: int = field(default=1, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.paired_indexer_banks != (self.indexer_bank_count == 2):
@@ -89,6 +90,8 @@ class DSASharedBlockLayout:
             raise ValueError("capacity_bundles must be positive")
         if self.bundle_multiplier <= 0:
             raise ValueError("bundle_multiplier must be positive")
+        if type(self.indexer_factor) is not int or self.indexer_factor <= 0:
+            raise ValueError("indexer_factor must be positive")
         if (
             min(self.latent_element_size, self.indexer_element_size) <= 0
             or self.indexer_scale_page_size_bytes < 0
@@ -107,11 +110,11 @@ class DSASharedBlockLayout:
             raise ValueError("Paired banks require the 128-token mixed indexer layout")
         if self.latent_dim != self.k_nope_dim + self.k_pe_dim:
             raise ValueError("latent_page/indexer_page ratio does not match k_nope+k_pe dims")
-        if (
-            self.indexer_bank_count * (self.nope_pages_per_bundle + self.pe_pages_per_bundle)
-            != self.indexer_blocks_per_bundle
-        ):
+        pages = self.nope_pages_per_bundle + self.pe_pages_per_bundle
+        if self.indexer_regions * pages != self.indexer_blocks_per_bundle:
             raise ValueError("DSA bundle page split is inconsistent")
+        if self.slot_count * self.indexer_blocks_per_bundle > 1 << 31:
+            raise ValueError("DSA indexer page IDs exceed the int32 block table")
 
     @property
     def bundle_page_size_bytes(self) -> int:
@@ -125,7 +128,12 @@ class DSASharedBlockLayout:
 
     @property
     def indexer_blocks_per_bundle(self) -> int:
-        return self.bundle_page_size_bytes // self.indexer_page_size_bytes
+        return self.indexer_regions * self.bundle_page_size_bytes // self.indexer_page_size_bytes
+
+    @property
+    def indexer_regions(self) -> int:
+        """G0 regions spanned by the canonical indexer view per parent."""
+        return self.indexer_factor * self.indexer_bank_count
 
     @property
     def indexer_bank_count(self) -> int:
@@ -177,11 +185,17 @@ class DSASharedBlockLayout:
             raise ValueError("Paired banks require both C8 and BF16 indexer owners")
         if not 0 <= scale_layers <= indexer_layers:
             raise ValueError("Indexer scale layer count exceeds physical owners")
+        if self.paired_indexer_banks and self.indexer_factor == 1:
+            latent_layers += indexer_layers - scale_layers
         return (
-            latent_layers + (indexer_layers - scale_layers if self.paired_indexer_banks else 0)
-        ) * self.bundle_page_size_bytes + scale_layers * self.scale_bytes_per_bundle
+            latent_layers * self.bundle_page_size_bytes + scale_layers * self.scale_bytes_per_bundle
+        )
 
     def allocation_overhead_bytes(self, latent_layers: int, indexer_layers: int) -> int:
+        if self.indexer_factor > 1:
+            c8 = self.indexer_scale_layer_count or 0
+            used = self.indexer_regions * (indexer_layers - c8) + self.indexer_factor * c8
+            return (latent_layers - used + indexer_layers) * self.backing_alignment_bytes
         return (2 * latent_layers - indexer_layers) * self.backing_alignment_bytes
 
     def blocks_per_bundle(self, owner: DSASharedBlockOwner) -> int:
@@ -206,63 +220,17 @@ class DSASharedBlockLayout:
             return tuple(start + i for i in range(self.latent_blocks_per_bundle))
 
         if owner == DSASharedBlockOwner.INDEXER:
-            nope_start = bundle_id * self.nope_pages_per_bundle
-            pe_start = (
-                self.slot_count * self.nope_pages_per_bundle + bundle_id * self.pe_pages_per_bundle
-            )
-            return tuple(
-                list(range(nope_start, nope_start + self.nope_pages_per_bundle))
-                + list(range(pe_start, pe_start + self.pe_pages_per_bundle))
-            )
-        raise AssertionError(f"Unexpected DSA owner: {owner}")
-
-    def bundle_id_for_block(
-        self,
-        owner: DSASharedBlockOwner,
-        block_id: int,
-    ) -> int:
-        if block_id <= 0:
-            raise ValueError(f"block id {block_id} is not a real DSA block")
-        if owner == DSASharedBlockOwner.LATENT:
-            return block_id // self.latent_blocks_per_bundle
-
-        if owner == DSASharedBlockOwner.INDEXER:
-            nope_slab_pages = self.slot_count * self.nope_pages_per_bundle
-            if block_id < nope_slab_pages:
-                return block_id // self.nope_pages_per_bundle
-            return (block_id - nope_slab_pages) // self.pe_pages_per_bundle
-        raise AssertionError(f"Unexpected DSA owner: {owner}")
-
-
-class DSAPairedIndexerBlockLayout(DSASharedBlockLayout):
-    """Mixed-precision bundle with two physical indexer banks."""
-
-    @property
-    def indexer_bank_count(self) -> int:
-        return 2
-
-    @property
-    def indexer_blocks_per_bundle(self) -> int:
-        return self.indexer_bank_count * self.bundle_page_size_bytes // self.indexer_page_size_bytes
-
-    def block_ids_for_bundle(self, owner: DSASharedBlockOwner, bundle_id: int) -> tuple[int, ...]:
-        if bundle_id <= 0 or bundle_id > self.capacity_bundles:
-            raise ValueError(f"invalid bundle id {bundle_id}")
-        if owner == DSASharedBlockOwner.LATENT:
-            start = bundle_id * self.latent_blocks_per_bundle
-            return tuple(start + i for i in range(self.latent_blocks_per_bundle))
-        if owner == DSASharedBlockOwner.INDEXER:
-            banks = tuple(
-                bundle_id + bank * self.slot_count for bank in range(self.indexer_bank_count)
-            )
-            pe_base = self.slot_count * self.indexer_bank_count * self.nope_pages_per_bundle
+            # Enumerate a complete NoPE/RoPE pair before the next virtual
+            # slot so the INT8 permutation preserves contiguous DMA runs.
+            slots = self.slot_count
+            virtual = self.indexer_factor * slots
+            pe_base = slots * self.indexer_regions * self.nope_pages_per_bundle
+            planes = ((0, self.nope_pages_per_bundle), (pe_base, self.pe_pages_per_bundle))
             return tuple(
                 block
-                for base, width in (
-                    (0, self.nope_pages_per_bundle),
-                    (pe_base, self.pe_pages_per_bundle),
-                )
-                for bank in banks
+                for v in range(bundle_id, virtual, slots)
+                for base, width in planes
+                for bank in range(v, virtual * self.indexer_bank_count, virtual)
                 for block in range(base + bank * width, base + (bank + 1) * width)
             )
         raise AssertionError(f"Unexpected DSA owner: {owner}")
@@ -273,11 +241,24 @@ class DSAPairedIndexerBlockLayout(DSASharedBlockLayout):
         if owner == DSASharedBlockOwner.LATENT:
             return block_id // self.latent_blocks_per_bundle
         if owner == DSASharedBlockOwner.INDEXER:
-            nope_slab_pages = self.slot_count * self.indexer_bank_count * self.nope_pages_per_bundle
+            nope_slab_pages = self.slot_count * self.indexer_regions * self.nope_pages_per_bundle
             if block_id < nope_slab_pages:
-                return (block_id // self.nope_pages_per_bundle) % self.slot_count
-            return ((block_id - nope_slab_pages) // self.pe_pages_per_bundle) % self.slot_count
+                slot = block_id // self.nope_pages_per_bundle
+            else:
+                slot = (block_id - nope_slab_pages) // self.pe_pages_per_bundle
+            parent = slot % self.slot_count
+            if not parent or block_id >= self.row_count(owner):
+                raise ValueError(f"invalid indexer block {block_id}")
+            return parent
         raise AssertionError(f"Unexpected DSA owner: {owner}")
+
+
+class DSAPairedIndexerBlockLayout(DSASharedBlockLayout):
+    """Mixed-precision bundle with two physical indexer banks per set."""
+
+    @property
+    def indexer_bank_count(self) -> int:
+        return 2
 
 
 class DSASharedBundleAllocator:

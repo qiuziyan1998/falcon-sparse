@@ -110,8 +110,10 @@ def test_capacity_reaches_engine_log_only_for_final_pool(prefill, caplog, monkey
     assert lines[0].endswith(f"main_layers=8 indexers=2 c8=1 banks={4 if prefill else 1}")
 
 
-def test_group_projection_keeps_per_layer_dtype_and_physical_charge():
+@pytest.mark.parametrize("factor", [1, "auto"])
+def test_group_projection_keeps_per_layer_dtype_and_physical_charge(factor):
     engine = EngineOptions()
+    engine.kv_transfer_config.kv_connector_extra_config["indexer_bundle_factor"] = factor
     worker = cache(engine)
     config = generate_scheduler_kv_cache_config([worker])
     assert config.geometry == worker.geometry
@@ -133,8 +135,11 @@ def test_group_projection_keeps_per_layer_dtype_and_physical_charge():
     )
 
 
-def test_restore_promote_extend_retire_and_defer_free():
-    m = manager(EngineOptions())
+@pytest.mark.parametrize("factor", [1, "auto"])
+def test_restore_promote_extend_retire_and_defer_free(factor):
+    engine = EngineOptions()
+    engine.kv_transfer_config.kv_connector_extra_config["indexer_bundle_factor"] = factor
+    m = manager(engine)
     c = m.coordinator
     req = request("id", 61441)
     c.offers["id"] = admit(c.pool.options, req.num_tokens, req.num_tokens)

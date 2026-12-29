@@ -22,4 +22,5 @@ def options_for(config) -> Options:
         banks=extra.get("banks", 4 if producer else 1),
         require_prefix=prefix,
         free_slot_first=extra.get("free_slot_first", False),
+        indexer_bundle_factor=extra.get("indexer_bundle_factor", 1),
     )

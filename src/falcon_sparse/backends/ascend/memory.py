@@ -19,6 +19,8 @@ def allocate_views(
         raise ValueError("Invalid Falcon cache size")
     layout = geometry.layout(max(1, parents))
     slots = parents * geometry.slots_per_parent + 1
+    if parents and slots % geometry.slot_quantum:
+        raise ValueError("Grouped NoPE views require an aligned slot count")
     result = {}
     for names, stride in geometry.backing():
         length = slots * stride
@@ -33,14 +35,13 @@ def allocate_views(
         raw = raw.narrow(0, shift, length)
         scale = layout.scale_bytes_per_bundle * slots if any(n in geometry.c8 for n in names) else 0
         slab = raw[: length - scale]
-        # BF16 G1 layers can have two banks in mixed layouts. In that case
-        # RoPE starts after BOTH NoPE banks, with only the first used by G0.
-        pivot = slab.numel() * 512 // 576
+        # Keep all NoPE segments before all RoPE segments. Each group has
+        # one contiguous indexer view and a separate G0 slice per main layer.
+        pivot = slab.numel() * layout.k_nope_dim // layout.latent_dim
         rows = slots * layout.latent_blocks_per_bundle
-        main = (
-            slab[:pivot].view(torch.bfloat16).view(-1, BLOCK, 1, 512)[:rows],
-            slab[pivot:].view(torch.bfloat16).view(-1, BLOCK, 1, 64)[:rows],
-        )
+        nope = slab[:pivot].view(torch.bfloat16).view(-1, rows, BLOCK, 1, layout.k_nope_dim)
+        rope = slab[pivot:].view(torch.bfloat16).view(-1, rows, BLOCK, 1, layout.k_pe_dim)
+        main = (nope[0], rope[0])
         if any(n in geometry.index and n not in geometry.c8 for n in names):
             keys = (slab.view(torch.bfloat16).view(-1, BLOCK, 1, 128),)
         if scale:
@@ -50,11 +51,14 @@ def allocate_views(
             )
             if compressed[0].shape[0] != compressed[1].shape[0]:
                 raise ValueError("Falcon C8 key and scale extents differ")
-        for name in names:
+        for i, name in enumerate(names):
             if name in geometry.c8:
                 result[name] = compressed
             elif name in geometry.index:
                 result[name] = keys
             else:
-                result[name] = main
+                result[name] = (nope[i], rope[i]) if geometry.factor > 1 else main
+    if geometry.factor > 1:
+        # Falcon-KV registers layers in model order, independent of grouping.
+        return {name: result[name] for name in geometry.main + geometry.index}
     return result

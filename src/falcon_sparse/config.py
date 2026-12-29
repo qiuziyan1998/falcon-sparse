@@ -3,6 +3,8 @@
 """Validated, process-independent options for the Falcon 0.34 port."""
 
 from dataclasses import dataclass, field
+from itertools import islice
+from math import gcd
 from typing import Literal
 
 from .core.layout import (
@@ -15,6 +17,7 @@ from .core.plan import QueryPlan
 BLOCK = 128
 TOPK = 2048
 ABI = 2
+_Backing = tuple[tuple[tuple[str, ...], int], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +31,7 @@ class Options:
     banks: int = 1
     require_prefix: bool = False
     free_slot_first: bool = False
+    indexer_bundle_factor: int | Literal["auto"] = 1
     plan: QueryPlan = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -40,6 +44,11 @@ class Options:
             raise ValueError("Falcon requires DCP 1/2/4/8 and zero or one draft token")
         if type(self.free_slot_first) is not bool or (self.free_slot_first and self.dcp == 1):
             raise ValueError("free_slot_first is a boolean option for DCP decoders")
+        factor = self.indexer_bundle_factor
+        if factor != "auto" and (type(factor) is not int or factor < 1):
+            raise ValueError("indexer_bundle_factor must be a positive integer or 'auto'")
+        if self.prefill and factor != 1:
+            raise ValueError("indexer_bundle_factor applies only to the decoder")
         if self.prefill:
             if self.dcp != 1 or self.banks != 4 or self.sharded or self.require_prefix:
                 raise ValueError("Falcon prefill uses DCP1, four banks and a replicated indexer")
@@ -63,7 +72,7 @@ class Options:
 
     @property
     def signature(self) -> tuple:
-        return (
+        signature = (
             ABI,
             self.role,
             self.dcp,
@@ -72,6 +81,9 @@ class Options:
             self.banks,
             self.free_slot_first,
         )
+        if self.indexer_bundle_factor != 1:
+            signature += ("grouped-v1", self.indexer_bundle_factor)
+        return signature
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +96,9 @@ class Geometry:
     c8: frozenset[str]
     draft: frozenset[str] = frozenset()
     alignment: int = 0
+    factor: int = field(init=False)
+    slot_quantum: int = field(init=False, default=1)
+    _backing: _Backing = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if (
@@ -102,6 +117,22 @@ class Geometry:
             for name in self.index
         ):
             raise ValueError("Every indexer must have exactly one matching main layer")
+
+        # One set uses one region per indexer, plus a second region for
+        # each BF16 key plane when it shares page IDs with INT8 keys.
+        regions = 2 * len(self.index) - len(self.c8) if self.c8 else len(self.index)
+        limit = max(1, len(self.main) // regions)
+        requested = self.options.indexer_bundle_factor
+        factor = limit if requested == "auto" else requested
+        if factor > limit:
+            raise ValueError(f"indexer_bundle_factor={factor} exceeds the layout limit {limit}")
+        object.__setattr__(self, "factor", factor)
+        layout = self.layout(1)
+        object.__setattr__(self, "_backing", self._build_backing(layout))
+        if factor > 1 and self.alignment:
+            # Every main layer's NoPE slice starts at an aligned address.
+            step = layout.nope_pages_per_bundle * layout.indexer_page_size_bytes
+            object.__setattr__(self, "slot_quantum", self.alignment // gcd(self.alignment, step))
 
     @staticmethod
     def sibling(name: str) -> str:
@@ -130,27 +161,32 @@ class Geometry:
             indexer_scale_layer_count=len(self.c8),
             paired_indexer_banks=paired,
             backing_alignment_bytes=self.alignment,
+            indexer_factor=self.factor,
         )
 
-    def backing(self) -> tuple[tuple[tuple[str, ...], int], ...]:
+    def backing(self) -> _Backing:
         """Logical layers sharing each allocation and bytes per physical slot."""
-        layout = self.layout(1)
+        return self._backing
+
+    def _build_backing(self, layout: DSASharedBlockLayout) -> _Backing:
         stride = layout.bundle_page_size_bytes
         if self.options.prefill:
             return ((self.main + self.index, stride + layout.scale_bytes_per_bundle),)
         names = set(self.index)
+        spare = (n for n in self.main if self.sibling(n) not in names)
         result = []
         for name in self.main:
             indexer = self.sibling(name)
             if indexer not in names:
-                result.append(((name,), stride))
+                if self.factor == 1:
+                    result.append(((name,), stride))
                 continue
-            size = (
-                stride + layout.scale_bytes_per_bundle
-                if indexer in self.c8
-                else stride * layout.indexer_bank_count
-            )
-            result.append(((name, indexer), size))
+            width = self.factor if indexer in self.c8 else layout.indexer_regions
+            extra = tuple(islice(spare, width - 1)) if self.factor > 1 else ()
+            scale = layout.scale_bytes_per_bundle if indexer in self.c8 else 0
+            result.append(((name, *extra, indexer), stride * width + scale))
+        if self.factor > 1:
+            result.extend(((n,), stride) for n in spare)
         return tuple(result)
 
     @property
@@ -161,22 +197,23 @@ class Geometry:
         return sum(s for _, s in self.backing()) * (parents * self.slots_per_parent + 1)
 
     def bytes_required(self, parents: int) -> int:
+        """Smallest aligned allocation that can hold at least this many parents."""
+        if parents:
+            parents += -(parents + 1) % self.slot_quantum
         return self.payload_bytes(parents) + self.alignment * len(self.backing())
 
     def capacity(self, budget: int) -> int:
         """Reserve the null slot and alignment before dividing available HBM."""
-        return max(
-            0,
-            (budget - self.bytes_required(0))
-            // (self.slots_per_parent * sum(s for _, s in self.backing())),
-        )
+        slots = (budget - self.alignment * len(self.backing())) // self.payload_bytes(0)
+        slots -= slots % self.slot_quantum
+        return max(0, (slots - 1) // self.slots_per_parent)
 
 
 def indexer_ids(geometry: Geometry, parents: int) -> tuple[int, ...] | None:
     """Map logical BF16 pages to physical int8 pages, including reserved nulls."""
     layout = geometry.layout(max(1, parents))
     if layout.paired_indexer_banks:
-        return paired_bank_indexer_block_map(parents + 1)
+        return paired_bank_indexer_block_map(geometry.factor * (parents + 1))
     if geometry.options.prefill and 0 < len(geometry.c8) < len(geometry.index):
         count = (parents * geometry.slots_per_parent + 1) * layout.indexer_blocks_per_bundle
         return tuple(range(0, count * 2, 2))

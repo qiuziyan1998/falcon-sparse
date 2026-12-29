@@ -447,6 +447,30 @@ def test_strict_resume_cannot_shorten_sealed_promise(monkeypatch):
     assert not s.kv_cache_manager.usage
 
 
+def test_impossible_checkpoint_replay_does_not_block_waiting_queue(monkeypatch):
+    from lmcache.integration.vllm.preemption_checkpoint import CaptureSpec, PendingCheckpoint
+
+    # A short dense prompt grew before preemption. Only the first 2K were
+    # sealed, so the compact restore needs both scratch and a long live tail.
+    s = create(monkeypatch, [2048, 512], strict=True, parents=47)
+    r = request("tail", 2047)
+    r.max_tokens = 50000
+    r.append_output_token_ids([34] * (40000 - r.num_tokens))
+    r.num_preemptions = 1
+    r.status = RequestStatus.PREEMPTED
+    capture = CaptureSpec(r.request_id, 1, 1024, 39999, 1024, ((), ()), prefix_end=2047)
+    s.falcon.checkpoints[r.request_id] = PendingCheckpoint(
+        capture, status="ready", end=2048, sealed_end=2048
+    )
+    s.add_request(r)
+    s.add_request(request("next", 512))
+    step = s.schedule()
+    assert "checkpoint replay needs" in step.kv_connector_metadata.errors[0][1]
+    assert [key.req for key in step.kv_connector_metadata.loads] == ["next"]
+    assert update(s, step)[0].outputs[0].finish_reason == FinishReason.ERROR
+    assert r.request_id not in s.falcon.pool.active
+
+
 @pytest.mark.parametrize("strict", [False, True])
 def test_checkpoint_restore_miss_unanimous_retry(monkeypatch, strict):
     from lmcache.integration.vllm.preemption_checkpoint import CheckpointResult

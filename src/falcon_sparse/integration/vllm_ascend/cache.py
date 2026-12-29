@@ -20,7 +20,7 @@ from falcon_sparse.core.policy import ceil_div
 from falcon_sparse.integration.vllm.options import options_for
 
 ALIGNMENT = 2 * 1024 * 1024
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f"vllm.{__name__}")
 
 
 def bytes_per_parent(g: Geometry) -> int:
@@ -70,6 +70,22 @@ class FalconCacheConfig(KVCacheConfig):
     @property
     def usable_parents(self) -> int:
         return self.geometry.capacity(self.num_blocks * bytes_per_parent(self.geometry))
+
+    def log_capacity(self) -> None:
+        g = self.geometry
+        logger.info(
+            "Falcon KV %s: DCP=%d parents=%d usable=%d bytes_per_parent=%d "
+            "main_layers=%d indexers=%d c8=%d banks=%d",
+            g.options.role,
+            g.options.dcp,
+            self.num_blocks,
+            self.usable_parents,
+            bytes_per_parent(g),
+            len(g.main),
+            len(g.index),
+            len(g.c8),
+            g.options.banks,
+        )
 
 
 class FalconCacheBuilder(DefaultKVCacheConfigBuilder):
@@ -154,17 +170,4 @@ class FalconCacheBuilder(DefaultKVCacheConfigBuilder):
         # Physical zeroing happens in the worker with translated rows. Logical
         # scheduler handles must never reach V2's dense block-zeroing kernel.
         config.needs_kv_cache_zeroing = False
-        logger.info(
-            "Falcon KV %s: DCP=%d parents=%d usable=%d bytes_per_parent=%d "
-            "main_layers=%d indexers=%d c8=%d banks=%d",
-            g.options.role,
-            g.options.dcp,
-            num_blocks,
-            config.usable_parents,
-            bytes_per_parent(g),
-            len(g.main),
-            len(g.index),
-            len(g.c8),
-            g.options.banks,
-        )
         return config

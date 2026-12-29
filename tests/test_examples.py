@@ -60,7 +60,9 @@ def test_role_launcher(role):
     producer = role == "prefill"
     assert transfer["kv_role"] == ("kv_producer" if producer else "kv_consumer")
     if producer:
-        assert "--enforce-eager" in args and transfer["kv_connector_extra_config"]["banks"] == 4
+        assert transfer["kv_connector_extra_config"]["banks"] == 4
+        assert "--enforce-eager" not in args
+        assert json.loads(param("compilation-config")) == {"mode": "NONE", "cudagraph_mode": "NONE"}
     else:
         assert json.loads(param("additional-config"))["scheduler_config"][
             "recompute_scheduler_enable"

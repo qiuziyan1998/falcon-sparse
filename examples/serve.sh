@@ -17,7 +17,8 @@ case "$role" in
     dcp=1
     port=7910
     opts=(
-      --enforce-eager
+      # Keep prefill eager while allowing Triton warmup before serving.
+      --compilation-config '{"mode":"NONE","cudagraph_mode":"NONE"}'
       --kv-transfer-config '{"kv_connector":"FalconPrefillConnector","kv_connector_module_path":"falcon_sparse.integration.vllm.connector","kv_role":"kv_producer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"banks":4}}'
     )
     ;;

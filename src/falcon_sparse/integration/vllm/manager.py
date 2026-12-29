@@ -71,6 +71,8 @@ class Coordinator(KVCacheCoordinatorNoPrefixCache):
         self.pool = Pool(kv_cache_config.geometry, kv_cache_config.usable_parents)
         if self.pool.options.dcp != dcp_world_size:
             raise ValueError("Scheduler DCP does not match the Falcon layout")
+        # Report the final common allocation, after vLLM reconciles the workers.
+        kv_cache_config.log_capacity()
         self.block_pool = Handles(self.pool, hash_block_size)
         self.eagle_group_ids = {
             i for i, g in enumerate(kv_cache_config.kv_cache_groups) if g.is_eagle_group

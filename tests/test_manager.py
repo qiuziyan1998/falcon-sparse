@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the Falcon Sparse project
 """Use vLLM and Ascend's own spec classes and real scheduler request objects."""
 
+import logging
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -91,6 +92,22 @@ def manager(engine, parents=512):
 
 def request(name, n):
     return Request(name, [1024] * n, SamplingParams(max_tokens=1000), None)
+
+
+@pytest.mark.parametrize("prefill", [True, False])
+def test_capacity_reaches_engine_log_only_for_final_pool(prefill, caplog, monkeypatch):
+    engine = EngineOptions(role="kv_producer", dcp=1, sharded=False) if prefill else EngineOptions()
+    engine_log = logging.getLogger("vllm")
+    monkeypatch.setattr(engine_log, "handlers", [caplog.handler])
+    monkeypatch.setattr(engine_log, "propagate", False)
+    with caplog.at_level(logging.INFO, logger="vllm"):
+        cache(engine, parents=600)
+        manager(engine, parents=512)
+    lines = [line for line in caplog.messages if line.startswith("Falcon KV ")]
+    assert len(lines) == 1
+    role = "prefill" if prefill else "decode"
+    assert lines[0].startswith(f"Falcon KV {role}: DCP={engine.dcp} parents=512 usable=")
+    assert lines[0].endswith(f"main_layers=8 indexers=2 c8=1 banks={4 if prefill else 1}")
 
 
 def test_group_projection_keeps_per_layer_dtype_and_physical_charge():

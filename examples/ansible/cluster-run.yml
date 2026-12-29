@@ -1,0 +1,1146 @@
+---
+# Place the other three files in templates/ and reuse inventory-run.ini.
+# --tags stage fetches the public Release image once on the controller and distributes it.
+# --tags sync fetches Git sources and ARM64 wheels once on the Ansible controller.
+# On idle hosts use --tags hugepages,sync or --tags hugepages,start to reserve pages.
+# --tags stop releases this deployment's increase. Use --tags release_hugepages to retry.
+# Render previews in run/preview. Configure applies the templates to a stopped deployment.
+# --tags proxy refreshes the proxy without building or restarting the models.
+# On a stopped cluster use --tags configure,proxy to apply the new model settings too.
+# Add -e restart_proxy=true after draining traffic to switch the running proxy.
+# Additional tags are check_branch, check, status, capacity, smoke, test_60k and test_1m.
+# First sync creates a private container and builds the four checkouts. Use separate
+# --tags stop, --tags sync, --tags start invocations for later upgrades.
+- name: Falcon Sparse 0.34 | TP4 DP4 prefill and TP2 DCP2 DP8 decode
+  hosts: vllm_nodes
+  gather_facts: false
+  strategy: linear
+  any_errors_fatal: true
+  vars:
+    # Host paths are identical in Docker. Use a fresh directory and a dedicated container.
+    workspace_root: /workspace/falcon-v034
+    artifact_dir: /workspace/falcon-artifacts
+    controller_artifacts: "{{ playbook_dir }}"
+    # Set to an SSH inventory hostname with working GitHub access, e.g. -e stage_download_host=p11.
+    stage_download_host: localhost
+    stage_download_dir: "{{ artifact_dir }}"
+    stage_downloader: auto  # wget first, then the Git HTTPS helper, then curl
+    stage_environment: {}  # optional download host https_proxy/no_proxy via Ansible Vault
+    container_name: falcon-034-pd
+    model_path: /workspace/models/GLM-5.3-w4a8c8
+    served_model_name: GLM-5.3-falcon
+    # Per host. LMCache uses tmpfs THP, Mooncake uses a separate 2 MiB HugeTLB pool.
+    shm_gib: 576
+    lmcache_host_gib: 500
+    mooncake_host_gib: 500
+    image: falcon-r47/vllm-ascend:034-beada073
+    image_id: sha256:beada073f58120940b28d03023744f0f217fb94bf822263db5fca265a8a9fd95
+    master_ip: "{{ hostvars[groups.mooncake_master[0]].local_ip }}"
+    proxy_ip: "{{ hostvars[groups.proxy[0]].local_ip }}"
+    run_dir: "{{ workspace_root }}/run"
+    launch: "{{ run_dir }}/launch.sh"
+    render_dir: "{{ run_dir ~ '/preview' if 'render' in ansible_run_tags else run_dir }}"
+    manage_mooncake_master: true  # false for an external master on the same inventory endpoint
+    remote_fill_port: 19000  # plus the global decoder rank
+    local_instances: "{{ 2 if node_kind == 'P' else 4 }}"
+    bench_input_tokens: 60000
+    bench_output_tokens: 700
+
+    # The controller resolves branches once, caches Git objects privately and
+    # distributes only the selected revisions over the inventory SSH connections.
+    # Export FALCON_GITHUB_TOKEN on the controller or use its Git credential helper.
+    # -e source_ref=feat/falcon-sparse-offload follows that branch in all four repos.
+    # -e use_local_checkouts=true instead verifies existing managed-host checkouts.
+    use_local_checkouts: false
+    git_environment: {}   # Optional controller-only proxy environment from Ansible Vault.
+    controller_wheels: true  # Download the image's seven supplemental ARM64 wheels once.
+    build_environment: {} # Optional package index/proxy for the wheel download.
+    restart_proxy: false
+    proxy_ref: 107e11418f8685dcad73a6327ecbfa4f0fd8a50a
+    proxy_helpers: [decoder_routing, load_balance_proxy_server_enhanced, pd_serving_perf, profile_routes, remote_fill_placement, vllm_token_counter]
+    repositories:
+      - name: vllm
+        url: https://github.com/qiuziyan1998/vllm-v0.34.git
+        ref: 0bb4ce2a49fdedabe0a3e392c8bee3e6d1b3ba70
+      - name: vllm-ascend
+        url: https://github.com/qiuziyan1998/vllm-ascend-v0.34.git
+        ref: 7b5e413b8ec465a822e87c3edf5e7d0c0b799d7f
+      - name: falcon-kv
+        url: https://github.com/qiuziyan1998/falcon-kv.git
+        ref: 814afc760f6de85bba2266645b2cb9baf170bbfb
+      - name: falcon-sparse
+        url: https://github.com/qiuziyan1998/falcon-sparse.git
+        ref: 94500a692bc2aafabb0cd132088b0645c6e905ea
+
+    # All four hosts are Ascend910B3. Override npu_soc only for a different device.
+    build_jobs: 12
+    build_vllm_ascend: true
+    build_falcon_kv: true
+    build_falcon_sparse: true
+
+  tasks:
+    - name: Validate the two independent EP16 groups
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - groups.prefill_nodes | length == 2 and groups.decode_nodes | length == 2
+          - groups.prefill_nodes | intersect(groups.decode_nodes) | length == 0
+          - (groups.prefill_nodes + groups.decode_nodes) | sort == groups.vllm_nodes | sort
+          - groups.mooncake_master | length == 1 and groups.proxy | length == 1
+          - (groups.mooncake_master + groups.proxy) | difference(groups.vllm_nodes) | length == 0
+          - groups.vllm_nodes | map('extract', hostvars, 'local_ip') | unique | list | length == 4
+          - node_kind == ('P' if inventory_hostname in groups.prefill_nodes else 'D')
+          - groups.prefill_nodes | map('extract', hostvars, 'dp_rpc_port') | map('int') | unique | list | length == 1
+          - groups.decode_nodes | map('extract', hostvars, 'dp_rpc_port') | map('int') | unique | list | length == 1
+          - (service_port | int) > 0 and (service_port | int) + (local_instances | int) <= 65536
+          - (dp_rpc_port | int) > 0 and (dp_rpc_port | int) < 65536
+          - workspace_root is match('^/workspace/[a-zA-Z0-9_./-]+$') and '..' not in workspace_root
+          - "not (['start', 'test_1m', 'test_60k'] | intersect(ansible_run_tags)) or ansible_play_hosts_all | length == 4"
+          - "['smoke', 'test_1m', 'test_60k'] | intersect(ansible_run_tags) | length <= 1"
+          - "not (['smoke','test_1m','test_60k'] | intersect(ansible_run_tags)) or (groups.test_client | default([]) | intersect(ansible_play_hosts_all) | length == 1)"
+          - "'render' not in ansible_run_tags or ansible_run_tags | length == 1"
+          - "'proxy' not in ansible_run_tags or (not (ansible_run_tags | difference(['proxy','configure'])) and groups.proxy[0] in ansible_play_hosts_all)"
+          - "'configure' not in ansible_run_tags or not (restart_proxy | bool)"
+          - "not (['stop', 'release_hugepages'] | intersect(ansible_run_tags)) or not (['hugepages', 'start', 'sync', 'check'] | intersect(ansible_run_tags))"
+          - "'all' not in ansible_run_tags"
+        fail_msg: "Use the four-host inventory, a single test_client for tests and separate --tags invocations."
+
+    - name: Acquire the public Docker image once and stage it on the four hosts
+      tags: [never, stage]
+      block:
+        - name: Check the controller for an already verified image
+          delegate_to: localhost
+          become: false
+          run_once: true
+          ansible.builtin.stat:
+            path: "{{ controller_artifacts }}/falcon-ascend-034-arm64.tar"
+            checksum_algorithm: sha256
+          register: local_image
+
+        - name: Select the download location
+          run_once: true
+          ansible.builtin.set_fact:
+            need_image: "{{ (local_image.stat.checksum | default('')) != '602969658dbf237984aa2d8e0568123f047a19d7db2555297e56b85094194373' }}"
+
+        - name: Create the staging directory on the SSH download host
+          when: (need_image | bool) and stage_download_host != 'localhost'
+          delegate_to: "{{ stage_download_host }}"
+          become: false
+          run_once: true
+          ansible.builtin.file:
+            path: "{{ stage_download_dir }}"
+            state: directory
+            mode: '0700'
+
+        - name: Download and verify the image on the selected machine
+          when: need_image | bool
+          delegate_to: "{{ stage_download_host }}"
+          become: false
+          run_once: true
+          environment: "{{ stage_environment }}"
+          ansible.builtin.command:
+            argv: ["{{ ansible_playbook_python if stage_download_host == 'localhost' else 'python3' }}", "-", "{{ stage_downloader }}"]
+            chdir: "{{ controller_artifacts if stage_download_host == 'localhost' else stage_download_dir }}"
+            stdin: |
+              import concurrent.futures, hashlib, os, pathlib, shutil, subprocess, sys, tempfile
+              root = pathlib.Path.cwd()
+              archive = root / "falcon-ascend-034-arm64.tar"
+              expected = "602969658dbf237984aa2d8e0568123f047a19d7db2555297e56b85094194373"
+              def sha256(path):
+                  h = hashlib.sha256()
+                  with path.open("rb") as f:
+                      for block in iter(lambda: f.read(4 << 20), b""):
+                          h.update(block)
+                  return h.hexdigest()
+              if archive.is_file() and sha256(archive) == expected:
+                  print("Using verified image", archive)
+                  raise SystemExit(0)
+              base = "https://github.com/qiuziyan1998/falcon-sparse/releases/download/falcon-034-910b3-20261225/"
+              checksums = """ae8eade61d9dd36c02bb583ed64998bab434790fd5818c7ace113bb848a2b939
+              55eb336b105d92b84d0117a0cb5699c69091fec586211943d1ed1dd254eeb1d9
+              dd268a6bddb040695107d67b7d5149f2b456f3376e440bc7aff92543f6b9cb09
+              c3e65ea4aa8ea164c2174815ddf432179509ffe0c704309363e0a7e982e08167
+              331a76693aaae48efb0ad4722223097e8b3b6c4efbe318212c8fe08b6e614ece
+              9fdb252972d2a0032c21e33e2f91461da58a3bd02c90e8b6581ec4a437d2df06
+              f2da203d6c6e400cb5575db9ae2e085667af2cc34b6ea58c25fc02b61c5ccad1
+              83db8d06e61d98d6597fb83527244ffef2d4a4b2321b79ff7860b3bdc8d7136f
+              ea8285263c3529a7199586921a830f5c3909a0f6a6381118b8a4978947579a76
+              2e1706f0656d28c1392b5ad363d561d0a41352f258de4dfb251df1a6ae2a0e61
+              d7b733d06ad1988c79c2f3fa2a08d96eb0143c96da7774b88eb41fadbf882f69
+              61c6e1617a99a33fb0863ebb8c66dd7d13799e063c4b7865c42240adcf1549c4
+              b8a5d08088e4215f4ce1803620b5d9350c162d5865c805f195da70a229c902dc
+              251036aede2e320c84dc4b9d30d8fd103e5885b53e770e0af3868769c1147cf9
+              9bcca4b86d8bbd6d5c7423cc5bc64b9a15c7386e933dd86ea5cf2af9e3305e87
+              21925505f22984c12fa750da749d410ad7f5db0b222cc761e3be6209a525fb2e
+              8b9cc36115e22d694ceb29175415e38eac9ca59c9d9b9b330f373dd7507a4ccc
+              f982bd60f45802b78b69e53712e11c261cfcad560002e9325605962cf34a4771
+              f388af2d35efc17cb4b6e989f951c0d9c29a1098c99f935122efc0870f694d9e
+              098c37fdc0fadbc2040a57fbd07f1baf7daca0a668af5783a7bd98941505d15f
+              999eb1fc4032845edc7bfc2473a1cef21c1ffae85dc9ddf02ade07ed30b97e71
+              da07ebc2a38f8ffe775b684823d19bcb4d3fb51b38621eaf1bd4287d7ae21f20
+              13d725410d192cde2fde9a0588557e1db14092c4dedc9d826ce743bbc1aacb44
+              a941e23907f64ae089a72da8bf3fb4037d6780550ac9aad31525e9f9bd954a2e
+              e7c1e8b6b4a65493d536f027e4bc9be166f81afa7683287aa0efd5279cb77980
+              b15d06a1a9ac1bedc2c8a8a975f4e5de866ea19174bfbef14c4ab1b2e8b1fecb
+              d7ccd891771dec6928002cc27bbaf0b1143bf162d51d4a228a453dc29df07d75
+              28279e22ffd49375d60f48a8087f3c8d012ae0c8a0d4c25387eaf63087194308
+              8b7f9c3d90d7512a62ab25f22cbcd090516c0dfdee2c54385f22e923c6a283fc
+              d091f9a28a39ccf7833b786f098a9b858944cb709af387202ba3144517fce79f
+              40afebf5e6e1345e08a97856bde6098cd0382af7aa4aee61b7086a276938c534
+              72404dd6bc1e1a4223b0d807f802b7ba7c598a88699e23e9810a9ef72815c7f1
+              a9c040a6eb597125f77e1415d5d4b9659a8c1f5a44013cf63a868e29348ccfc7
+              b91c128a645e06954082a778ec4473457b28aafeed689e1a0aac28eef876fbec
+              8688f53f26e9970884474580bba2d6ce08d9087412ae5cc8074adfdce0ce4ce6
+              18af04659911bab0aba5b7766a2a2690b4665f80eb17503efa871ce09ab51211
+              8722e8744323c58bcc92ab302af0518c59642e1540747445c51822d97cc9b5c0
+              06d8da9fc59e8870fc2f877380f58ba2f6c39633ec8833e26627931fbef39e89
+              43ffcf5e547aac399427ea11765b351fbf67f9e1b26c13f563c78629288e7f52
+              0c540e61b170cba43ca69a5b68043311c7bbc942638314423b559c29e9c90278
+              e6080a45a0b9512d6db02b6ad73a2cdc7d41cdbce7bd34635e7b87cecfba9bf2
+              123ee3f8f2d0ee2ddf00f9de44dec9309beb92d088e85f3d587d9b8596546f6b
+              22f910d1ad73cdbb29a7b14b5625b7a871f2f3e05132fed6f99743d669d874ab
+              db52cd3df983f97cd85ae2fb2661b6f9fcbc5bcc2c7fa959bdc2b08809a638fa
+              70eecc15fa85593dc03d330478a0e1288cd30f6a53c40873e6e61eeff21948e8
+              6a1b5a871631fff7c1102a82a105dd79974633af79c04ca5e11b1416ffaaff74
+              607f8067acc89b456f37c71586cf0a7d4c9f29b910c04520d615e591b4dbb4f9
+              b395de6a87571c7a89577c3bf0c78a7ca4ed20459922046b106d5350cbd65f5d
+              7b94ea7e021a2b2e3c72b15fed9ab76f25f0067452fc69c1d4cd000386851124
+              3ee259d460b6f1fff1c7836ffba99f8176de89195d5939570ac8978dc89f7465
+              40f4ef4299f5bcb7e642818499ba8a94372dc98825934a5685856f59d53c09df
+              6bdb639642990742ff405e557c7b8477ac6f4e960375d0f7e2b2487db20907a7
+              081d7cbd46fd929e63f26df92ab5ad86330943cabb92ed330524766de9d48aaa
+              17cccb2a1228a975f566ba328614fa3a3f32f0447601896cc683a03dd6231aee
+              831780c11f642b0e555841257e3a4a0b203aad3699fd66de08e73ee3a4b2da8a
+              b2ff2fdd1ad1cd33430067d754ee4d38ca7dff395631aee389dd1a24ee7e52cf
+              ac9a729340db82a3f3a7f23380233927978798ea12e7a1f586aecb8ede4fb212
+              95b151451c3fb7f1a378afc6197ec8a13af92a918b4cfeda7f83520ed6840ae3
+              e56918c56b2bb350607010bf82c94472236be12738ac05ea16f15968ed141e2a
+              85b03fc66cf7e4bc462e8c11f6d00a82cb3156406dc03ab1aff43f11b38acba5
+              ee3d7e5cae417a35f7bf8b2fa8dcbdbe5ac4c25fcbd35477b0543b3e2990a2d9
+              6b79bb51aa311b8bab10051ec5f9a743cf7dbae6a3c3a08a790d81315f180c61
+              9a13d3394304a27d2eb4cf27ccf5cd38c6446e48ad73ad5cf957520d767d6c99
+              75ae1a8788a513f00a0f835fd65536f669c220acbe0d0823a7b90b74006b8cf8
+              b349e09ba5c62892b837f590b22b36b80e6125ab2ca6d695dc27ebca9f6c2c73""".splitlines()
+              parts = [archive.name + ".part-%03d" % i for i in range(len(checksums))]
+              cache = root / ".falcon-034-parts"
+              cache.mkdir(mode=0o700, exist_ok=True)
+              os.environ["GIT_TERMINAL_PROMPT"] = "0"
+              for key in ("https_proxy", "http_proxy", "no_proxy"):
+                  if key.upper() in os.environ:
+                      os.environ.setdefault(key, os.environ[key.upper()])
+              git = ["git", "-c", "http.followRedirects=true", "remote-https", "origin",
+                     "https://github.com/qiuziyan1998/falcon-sparse.git"]
+              tools = []
+              if shutil.which("wget"):
+                  tools.append("wget")
+              if shutil.which("git"):
+                  probe = subprocess.run(git, input=b"capabilities\n\n", capture_output=True)
+                  if b"get" in probe.stdout.splitlines():
+                      tools.append("git")
+              if shutil.which("curl"):
+                  tools.append("curl")
+              if sys.argv[1] != "auto":
+                  if sys.argv[1] not in tools:
+                      raise SystemExit("Requested downloader unavailable. Available: " + ", ".join(tools))
+                  tools = [sys.argv[1]]
+              def download(name):
+                  path = cache / name
+                  expected_part = checksums[int(name[-3:])]
+                  if path.is_file() and sha256(path) == expected_part:
+                      return
+                  if not tools:
+                      raise SystemExit("Install wget, curl or Git with the remote-https get capability")
+                  errors = []
+                  url = base + name
+                  for tool in list(tools):
+                      with tempfile.TemporaryDirectory(dir=cache) as tmp:
+                          stdin = b""
+                          if tool == "wget":
+                              cmd = ["wget", "-nv", "--tries=2", "--timeout=90", "-O", "part", url]
+                          elif tool == "git":
+                              cmd = git
+                              stdin = ("get " + url + " part\n\n").encode()
+                          else:
+                              cmd = ["curl", "-fsSL", "--connect-timeout", "20", "--retry", "2", "-o", "part", url]
+                          try:
+                              result = subprocess.run(cmd, cwd=tmp, input=stdin, capture_output=True, timeout=900)
+                          except subprocess.TimeoutExpired:
+                              errors.append(tool + " timed out")
+                              continue
+                          if result.returncode:
+                              errors.append(tool + " exit " + str(result.returncode))
+                              continue
+                          part = pathlib.Path(tmp) / "part"
+                          if part.is_file() and sha256(part) == expected_part:
+                              part.replace(path)
+                              return tool
+                          errors.append(tool + " SHA-256 mismatch")
+                  raise SystemExit(name + " failed: " + ", ".join(errors) + ". Verified parts retained in " + str(cache))
+              # Choose a working client once before starting parallel transfers.
+              for index, name in enumerate(parts):
+                  selected = download(name)
+                  if selected:
+                      print("Using", selected, "for release assets", flush=True)
+                      tools.remove(selected)
+                      tools.insert(0, selected)
+                      with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                          pending = [pool.submit(download, item) for item in parts[index+1:]]
+                          try:
+                              for future in concurrent.futures.as_completed(pending):
+                                  future.result()
+                          finally:
+                              for future in pending:
+                                  future.cancel()
+                      break
+
+
+              files = [cache / name for name in parts]
+              with tempfile.TemporaryDirectory(dir=root) as work:
+                  assembled = pathlib.Path(work) / archive.name
+                  with assembled.open("wb") as out:
+                      for p in files:
+                          with p.open("rb") as src:
+                              shutil.copyfileobj(src, out, 1024 * 1024)
+                  if sha256(assembled) != expected:
+                      raise SystemExit("Reassembled Docker archive SHA-256 mismatch")
+                  assembled.replace(archive)
+              for p in files:
+                  p.unlink()
+              print("Verified", archive)
+
+        - name: Fetch the assembled image via SSH without privilege escalation or slurping
+          when: (need_image | bool) and stage_download_host != 'localhost'
+          run_once: true
+          delegate_to: "{{ stage_download_host }}"
+          become: false
+          ansible.builtin.fetch:
+            src: "{{ stage_download_dir }}/falcon-ascend-034-arm64.tar"
+            dest: "{{ controller_artifacts }}/falcon-ascend-034-arm64.tar"
+            flat: true
+
+        - name: Verify the SSH copy on the controller before distributing it
+          when: (need_image | bool) and stage_download_host != 'localhost'
+          run_once: true
+          delegate_to: localhost
+          become: false
+          ansible.builtin.command:
+            chdir: "{{ controller_artifacts }}"
+            argv: [sha256sum, --check, "-"]
+            stdin: |
+              602969658dbf237984aa2d8e0568123f047a19d7db2555297e56b85094194373  falcon-ascend-034-arm64.tar
+          changed_when: false
+
+        - name: Prepare the host data disk
+          ansible.builtin.file:
+            path: "{{ artifact_dir }}"
+            state: directory
+            mode: '0700'
+
+        - name: Transfer the verified Docker image over the inventory SSH connection
+          vars:
+            ansible_remote_tmp: "{{ artifact_dir }}/.ansible-tmp"
+          ansible.builtin.copy:
+            src: "{{ controller_artifacts }}/falcon-ascend-034-arm64.tar"
+            dest: "{{ artifact_dir }}/falcon-ascend-034-arm64.tar"
+            mode: '0600'
+
+        - name: Verify the image on every host
+          ansible.builtin.command:
+            chdir: "{{ artifact_dir }}"
+            argv: [sha256sum, --check, "-"]
+            stdin: |
+              602969658dbf237984aa2d8e0568123f047a19d7db2555297e56b85094194373  falcon-ascend-034-arm64.tar
+          changed_when: false
+
+    - name: Identify this deployment before changing any container
+      tags: [never, stop, sync, start, check, configure, status, hugepages, release_hugepages, proxy]
+      ansible.builtin.shell: |
+        set -euo pipefail
+        name={{ container_name | quote }}
+        ids=$(docker ps -aq --filter "name=^/${name}$")
+        if [[ -z $ids ]]; then echo absent; exit; fi
+        docker inspect "$name" | python3 -c '
+        import json, sys
+        c = json.load(sys.stdin)[0]
+        if (c["Config"]["Labels"] or {}).get("falcon.sparse.root") != sys.argv[1]:
+            sys.exit("Container name is already in use by another deployment")
+        print(c["State"]["Status"])' {{ workspace_root | quote }}
+      args: {executable: /bin/bash}
+      changed_when: false
+      register: state_before
+
+    - name: Check whether a launcher exists
+      tags: [never, stop]
+      ansible.builtin.stat:
+        path: "{{ launch }}"
+      register: launcher_exists
+
+    # Stop the proxy first, then all model ranks, finally the master. The dedicated
+    # container owns its private tmpfs. No host-wide pkill or shared-memory deletion.
+    - name: Drain the proxy
+      tags: [never, stop]
+      when: state_before.stdout == 'running' and inventory_hostname in groups.proxy and launcher_exists.stat.exists
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ container_name }}", bash, "{{ launch }}", stop, proxy]
+
+    - name: Drain all local model ranks in parallel
+      tags: [never, stop]
+      when: state_before.stdout == 'running' and launcher_exists.stat.exists
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ container_name }}", bash, "{{ launch }}", stop, models]
+
+    - name: Stop Mooncake after worker shutdown
+      tags: [never, stop]
+      when: state_before.stdout == 'running' and inventory_hostname in groups.mooncake_master and manage_mooncake_master | bool and launcher_exists.stat.exists
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ container_name }}", bash, "{{ launch }}", stop, master]
+
+    - name: Release the private tmpfs and any remaining container resources
+      tags: [never, stop]
+      when: state_before.stdout == 'running'
+      ansible.builtin.command:
+        argv: [docker, stop, --time, '30', "{{ container_name }}"]
+
+    - name: Prepare the host runtime directory
+      tags: [never, sync, configure, render]
+      ansible.builtin.file:
+        path: "{{ render_dir }}/logs"
+        state: directory
+        mode: '0750'
+
+    - name: Refuse to change a live model or reuse an unrelated container
+      tags: [never, sync, configure, start, check, hugepages]
+      ansible.builtin.shell: |
+        set -euo pipefail
+        name={{ container_name | quote }}
+        if [[ {{ state_before.stdout | quote }} != absent ]]; then
+            running=$(docker inspect "$name" | python3 -c '
+        import json, sys
+        c = json.load(sys.stdin)[0]
+        if c["Image"] != sys.argv[1] or c["HostConfig"]["IpcMode"] != "private":
+            sys.exit("Container has a different image or IPC mode")
+        if not any(m["Source"]=="/workspace" and m["Destination"]=="/workspace" and m["RW"] for m in c["Mounts"]):
+            sys.exit("The existing container lacks /workspace:/workspace. Use a fresh container name.")
+        print(c["State"]["Status"])' {{ image_id | quote }})
+            if [[ $running == running ]]; then
+                docker exec "$name" bash -c '
+                  for file in "$1"/*.lock; do
+                    if [[ -e "$file" ]] && ! flock -n "$file" true; then
+                      echo "Service active. Use --tags stop first." >&2
+                      exit 1
+                    fi
+                  done' _ {{ run_dir | quote }}
+            fi
+        fi
+      args: {executable: /bin/bash}
+      changed_when: false
+
+    # Host-wide pool. Only shrink the increase made by this deployment, after Docker stops.
+    - name: Manage the Mooncake 2 MiB HugeTLB reservation
+      tags: [never, hugepages, stop, release_hugepages]
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "-"
+          - "{{ 'reserve' if 'hugepages' in ansible_run_tags else 'release' }}"
+          - "{{ container_name }}"
+          - "{{ workspace_root }}"
+          - "{{ mooncake_host_gib | int }}"
+          - "{{ lmcache_host_gib | int }}"
+          - "{{ hugepage_release_timeout | default(60) | int }}"
+          - "{{ legacy_hugepages_were_zero | default(false) | bool | int }}"
+        stdin: |
+          import fcntl, json, os, subprocess, sys, time
+          from pathlib import Path
+
+          action, name, root = sys.argv[1:4]
+          store, slab, timeout, legacy = map(int, sys.argv[4:])
+          need = store * 512
+          pool = Path("/sys/kernel/mm/hugepages/hugepages-2048kB")
+          knob = pool / "nr_hugepages"
+          # /run is host-local, outside the container and cleared on reboot.
+          state = Path("/run/falcon-sparse-hugetlb")
+          state.mkdir(mode=0o700, exist_ok=True)
+          lock = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+          fcntl.flock(lock, fcntl.LOCK_EX)
+          marker = state / "pool.json"
+          owner = [Path("/proc/sys/kernel/random/boot_id").read_text().strip(), name, root]
+
+          def done(message):
+              print(message)
+              sys.exit(0)
+
+          def count(key):
+              return int((pool / key).read_text())
+
+          def available():
+              return count("free_hugepages") - count("resv_hugepages")
+
+          def ram():
+              return int(next(row for row in Path("/proc/meminfo").read_text().splitlines()
+                              if row.startswith("MemAvailable:")).split()[1]) * 1024
+
+          def record(before, after):
+              tmp = marker.with_suffix(".tmp")
+              tmp.write_text(json.dumps(dict(owner=owner, before=before, after=after)))
+              tmp.replace(marker)
+
+          def resize(expected, target):
+              if count("nr_hugepages") != expected or count("surplus_hugepages"):
+                  sys.exit("Host HugeTLB pool changed or has surplus pages. No resize attempted.")
+              if target < expected and available() < expected - target:
+                  sys.exit("Pages are in use or committed. Retry --tags release_hugepages after they drain.")
+              if target > expected:
+                  record(expected, target)
+              knob.write_text(str(target))
+              return count("nr_hugepages")
+
+          saved = json.loads(marker.read_text()) if marker.exists() else None
+          legacy = legacy and saved is None
+          if saved and saved["owner"] != owner:
+              if action == "release":
+                  done("unchanged: HugeTLB record belongs to another deployment or boot")
+              sys.exit("Another deployment or boot owns the HugeTLB record. Pool unchanged.")
+          if action == "release" and not saved and not legacy:
+              done("unchanged: no recorded HugeTLB increase for this deployment")
+          if not pool.is_dir():
+              sys.exit("The host has no 2 MiB HugeTLB support")
+          current = count("nr_hugepages")
+          before = saved["before"] if saved else current
+          if saved:
+              if not 0 <= before < saved["after"]:
+                  sys.exit("Invalid HugeTLB record. Pool unchanged.")
+              if current == before:
+                  marker.unlink()
+                  saved = None
+              elif current != saved["after"]:
+                  sys.exit(f"HugeTLB total changed from {saved['after']} to {current}. Inspect the host before retrying.")
+
+          if action == "release":
+              if not saved:
+                  if not legacy or not current:
+                      done("unchanged: no outstanding HugeTLB increase")
+                  # Older playbooks kept no record. The operator must confirm a previously empty pool.
+                  if current != need or current != 256000 or available() != current:
+                      sys.exit("Legacy cleanup requires exactly 256000 idle 2 MiB pages and a 500 GiB configuration. Pool unchanged.")
+                  before = 0
+              delta = current - before
+              deadline = time.monotonic() + timeout
+              while available() < delta and time.monotonic() < deadline:
+                  time.sleep(1)
+              if subprocess.check_output(["docker", "ps", "-q", "--filter", f"name=^/{name}$"]).strip():
+                  sys.exit("Falcon container still running. Use --tags stop before releasing pages.")
+              actual = resize(current, before)
+              if actual != before:
+                  sys.exit(f"Kernel returned {actual} pages instead of {before}. Inspect the host pool.")
+              if saved:
+                  marker.unlink()
+              done(f"released={delta} pages ({delta/512:g} GiB) restored_pool={actual}")
+
+          if need <= 0 or slab <= 0:
+              sys.exit("Expected positive Mooncake and LMCache budgets")
+          extra = max(0, need - available())
+          reserve = (slab + 128) << 30
+          if ram() < reserve + (extra << 21):
+              sys.exit("Insufficient available RAM for Mooncake, LMCache and 128 GiB headroom. Stop other workloads first.")
+          if extra:
+              if saved:
+                  sys.exit("Existing reservation is short of free pages. Stop before reserving again.")
+              target = current + extra
+              actual = resize(current, target)
+              if actual != target or available() < need or ram() < reserve:
+                  if actual == current:
+                      marker.unlink()
+                  elif current < actual <= target:
+                      record(current, actual)
+                      if resize(actual, current) == current:
+                          marker.unlink()
+                  sys.exit(f"Cannot reserve {need} free pages with headroom. Pool now {count('nr_hugepages')}. Check fragmentation.")
+          done(f"added={extra} available_2MiB={available()} required={need} Mooncake={store}GiB")
+      register: hugepages
+      changed_when: "hugepages.rc == 0 and not hugepages.stdout.startswith(('added=0 ', 'unchanged:'))"
+
+    - name: Show the host HugeTLB result
+      tags: [never, hugepages, stop, release_hugepages]
+      ansible.builtin.debug:
+        var: hugepages.stdout
+
+    - name: Render the common launcher and the local role configuration
+      tags: [never, sync, configure, render]
+      ansible.builtin.template:
+        src: "{{ item.src }}"
+        dest: "{{ render_dir }}/{{ item.name }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - {src: run_falcon.sh, name: launch.sh, mode: '0750'}
+        - {src: "lmcache_{{ node_kind | lower }}.yaml", name: lmcache.yaml, mode: '0640'}
+
+    - name: Load the pinned ARM64 image when needed
+      tags: [never, sync]
+      ansible.builtin.shell: |
+        set -euo pipefail
+        root={{ workspace_root | quote }}
+        image={{ image | quote }}
+        if ! docker image inspect "$image" >/dev/null 2>&1; then
+            cd {{ artifact_dir | quote }} || { echo "Run --tags stage first."; exit 1; }
+            echo '602969658dbf237984aa2d8e0568123f047a19d7db2555297e56b85094194373  falcon-ascend-034-arm64.tar' | sha256sum -c -
+            docker load -i falcon-ascend-034-arm64.tar
+        fi
+        docker image inspect "$image" | python3 -c 'import json,sys
+        if json.load(sys.stdin)[0]["Id"] != sys.argv[1]: sys.exit("Wrong image ID")' {{ image_id | quote }}
+      args: {executable: /bin/bash}
+
+    - name: Prepare a single private snapshot on the controller
+      tags: [never, sync, proxy]
+      when: not (use_local_checkouts | bool)
+      run_once: true
+      delegate_to: localhost
+      become: false
+      block:
+        - name: Create the controller cache outside the public release files
+          ansible.builtin.file:
+            path: "{{ controller_artifacts }}/.falcon-sync"
+            state: directory
+            mode: '0700'
+
+        - name: Fetch the pinned proxy and, on full sync, the model repositories
+          environment: "{{ git_environment }}"
+          ansible.builtin.shell: |
+            set -euo pipefail
+            umask 077
+            export GIT_TERMINAL_PROMPT=0
+            command -v git >/dev/null || { echo 'Install Git on the Ansible controller.' >&2; exit 1; }
+            exec 9>sync.lock
+            flock 9
+            tmp=$(mktemp -d "$PWD/.prepare.XXXXXXXX")
+            trap 'rm -rf -- "$tmp"' EXIT
+            resolve() {
+                local name=$1 url=$2 ref=$3 bare="$PWD/$1.git" sha
+                local -a auth=()
+                if [[ "$url" == https://github.com/* && -n "${FALCON_GITHUB_TOKEN:-}" ]]; then
+                    auth=(-c credential.helper= -c 'credential.https://github.com.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$FALCON_GITHUB_TOKEN"; fi; }; f')
+                fi
+                if [[ ! -d "$bare" ]]; then git init -q --bare --template= "$bare"; fi
+                if [[ "$ref" =~ ^[0-9a-f]{40}$ ]] && git -C "$bare" cat-file -e "$ref^{commit}" 2>/dev/null; then
+                    sha=$ref
+                else
+                    echo "Controller fetching $name ($ref)" >&2
+                    git -C "$bare" "${auth[@]}" fetch -q --no-tags --depth=1 --no-recurse-submodules "$url" "$ref"
+                    sha=$(git -C "$bare" rev-parse --verify 'FETCH_HEAD^{commit}')
+                fi
+                git -C "$bare" update-ref refs/heads/snapshot "$sha"
+                printf '%s %s\n' "$name" "$sha" >> "$tmp/revisions"
+            }
+            {% if 'sync' in ansible_run_tags %}
+            {% for repo in repositories %}
+            resolve {{ repo.name | quote }} {{ repo.url | quote }} {{ (source_ref | default(repo.ref, true)) | quote }}
+            {% endfor %}
+            resolve catlass https://gitcode.com/cann/catlass.git "$(git -C vllm-ascend.git rev-parse refs/heads/snapshot:csrc/third_party/catlass)"
+            resolve kvcache-ops https://gitcode.com/gcw_LBsQh0mD/kvcache-ops.git "$(git -C falcon-kv.git rev-parse refs/heads/snapshot:third_party/kvcache-ops)"
+            key=$(sha256sum "$tmp/revisions" | cut -d' ' -f1)
+            if [[ ! -s $key.tar ]]; then
+                # Fresh bare repositories contain one commit each. Never copy the
+                # controller Git configuration, helpers, history or working tree.
+                while read -r name sha; do
+                    dir="$tmp/$name.git"
+                    git init -q --bare --template= "$dir"
+                    git -C "$dir" fetch -q --no-tags --depth=1 "file://$PWD/$name.git" "$sha"
+                    git -C "$dir" update-ref HEAD "$sha"
+                    rm -f "$dir/FETCH_HEAD"
+                done < "$tmp/revisions"
+                tar -cf "$tmp/sources.tar" -C "$tmp" revisions {{ repositories | map(attribute='name') | map('quote') | join('.git ') }}.git catlass.git kvcache-ops.git
+                mv "$tmp/sources.tar" "$key.tar"
+            fi
+            sha256sum "$key.tar"
+            {% endif %}
+            # Only these six helpers are sent to the proxy. No Falcon-Infer clone is shipped.
+            resolve falcon-infer https://github.com/qiuziyan1998/falcon-infer.git {{ proxy_ref | quote }}
+            rev=$(git -C falcon-infer.git rev-parse refs/heads/snapshot)
+            mkdir "$tmp/proxy"
+            for helper in {{ proxy_helpers | join(' ') }}; do
+                git -C falcon-infer.git show "$rev:examples/disaggregated_prefill_v1/$helper.py" > "$tmp/proxy/$helper.py"
+            done
+            (cd "$tmp/proxy" && tar --mtime=@0 --owner=0 --group=0 -cf ../proxy.tar -- *.py)
+            proxy=$(sha256sum "$tmp/proxy.tar" | cut -d' ' -f1)
+            mv "$tmp/proxy.tar" "proxy-$proxy.tar"
+            sha256sum "proxy-$proxy.tar"
+          args:
+            chdir: "{{ controller_artifacts }}/.falcon-sync"
+            executable: /bin/bash
+          register: snapshots
+          changed_when: false
+
+        - name: Cache the pinned CPython 3.12 ARM64 wheels for offline installation
+          when: "'sync' in ansible_run_tags and controller_wheels | bool"
+          environment: "{{ build_environment }}"
+          ansible.builtin.shell: |
+            set -euo pipefail
+            umask 077
+            exec 9>sync.lock
+            flock 9
+            cat > requirements.txt <<'PINS'
+            uv==0.14.0 --hash=sha256:48006965143d897c13ea391911db5611305bddbfb87cd3703ee5ffe72515a471
+            redis==8.2.1 --hash=sha256:950fa56fe0e16d12f82ab793875f7516dcb3d0d42151accbdfed5a8775c971b1
+            caio==1.0.0 --hash=sha256:ad756b0ade7faf6eff9176c728a279f17a562ea450bf7fd7f00b9ff3cc683886
+            awscrt==0.38.3 --hash=sha256:51b5ad30e5fa90ff076424659c11fbcf5b68c0a56188886fddabab3bbc36b4ce
+            aiofile==3.14.0 --hash=sha256:24e86426f7717000016a99635561a7c2c010ec4ff8effdaf3a3b3f5ed3a01326
+            opentelemetry-exporter-prometheus==1.12.0rc1 --hash=sha256:1f0c8f93d62e1575313966ceb8abf11e9a46e1839fda9ee4269b06d40494280f
+            sortedcontainers==2.4.0 --hash=sha256:a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0
+            PINS
+            key=$(sha256sum requirements.txt | cut -d' ' -f1)
+            if [[ ! -s wheels-$key.tar ]]; then
+                tmp=$(mktemp -d "$PWD/.wheels.XXXXXXXX")
+                trap 'rm -rf -- "$tmp"' EXIT
+                {{ ansible_playbook_python | quote }} -m pip download --disable-pip-version-check --no-input \
+                    --no-deps --only-binary=:all: --require-hashes --implementation cp --python-version 312 \
+                    --platform manylinux_2_34_aarch64 --platform manylinux_2_28_aarch64 --platform manylinux2014_aarch64 \
+                    --abi cp312 --abi abi3 --abi none -r requirements.txt -d "$tmp" >&2
+                (cd "$tmp" && tar -cf wheels.tar -- *.whl)
+                mv "$tmp/wheels.tar" "wheels-$key.tar"
+            fi
+            sha256sum "wheels-$key.tar"
+          args:
+            chdir: "{{ controller_artifacts }}/.falcon-sync"
+            executable: /bin/bash
+          register: wheel_snapshot
+          changed_when: false
+
+    - name: Send model sources and wheels over SSH
+      tags: [never, sync]
+      when: not (use_local_checkouts | bool)
+      ansible.builtin.copy:
+        src: "{{ controller_artifacts }}/.falcon-sync/{{ item[1].split()[1] }}"
+        dest: "{{ run_dir }}/{{ item[0] }}.tar"
+        mode: '0600'
+      loop: >-
+        {{ ([['sources', snapshots.stdout_lines[0]]]
+            + ([['wheels', wheel_snapshot.stdout]] if controller_wheels | bool else []))
+           if not (use_local_checkouts | bool) else [] }}
+
+    - name: Send only the proxy helpers to the proxy host
+      tags: [never, sync, proxy]
+      when: inventory_hostname in groups.proxy and not (use_local_checkouts | bool)
+      ansible.builtin.copy:
+        src: "{{ controller_artifacts }}/.falcon-sync/{{ snapshots.stdout_lines[-1].split()[1] }}"
+        dest: "{{ run_dir }}/proxy.tar"
+        mode: '0600'
+
+    - name: Install the selected proxy helpers without touching model checkouts
+      tags: [never, sync, proxy]
+      when: inventory_hostname in groups.proxy
+      ansible.builtin.command:
+        argv: [docker, run, --rm, -i, --pull=never, --network, none, --entrypoint, /bin/bash,
+               -v, "{{ workspace_root }}:{{ workspace_root }}", -w, "{{ workspace_root }}", "{{ image_id }}", -s]
+        stdin: |
+          set -euo pipefail
+          tmp=$(mktemp -d run/.proxy.XXXXXXXX)
+          trap 'rm -rf -- "$tmp"' EXIT
+          {% if use_local_checkouts | bool %}
+          for helper in {{ proxy_helpers | join(' ') }}; do
+              git -C falcon-infer show "{{ proxy_ref }}:examples/disaggregated_prefill_v1/$helper.py" > "$tmp/$helper.py"
+          done
+          {% else %}
+          echo '{{ snapshots.stdout_lines[-1].split()[0] }}  run/proxy.tar' | sha256sum --check --quiet
+          tar -xf run/proxy.tar -C "$tmp"
+          {% endif %}
+          mkdir -p run/proxy
+          for helper in {{ proxy_helpers | join(' ') }}; do
+              if ! cmp -s "$tmp/$helper.py" "run/proxy/$helper.py"; then
+                  mv "$tmp/$helper.py" "run/proxy/$helper.py"
+                  echo "Updated $helper"
+              fi
+          done
+      register: proxy_install
+      changed_when: proxy_install.stdout != ''
+
+    # Preserve site overrides and the running context limit on a proxy-only update.
+    - name: Read existing launcher options for the proxy update
+      tags: [never, proxy]
+      ansible.builtin.slurp:
+        src: "{{ launch }}"
+      register: active_launcher
+      no_log: true
+
+    - name: Quiet metrics access logs on each model's next start
+      tags: [never, proxy]
+      when: "'--disable-access-log-for-endpoints' not in (active_launcher.content | b64decode)"
+      ansible.builtin.lineinfile:
+        path: "{{ launch }}"
+        insertafter: '^ *--host "\$local_ip" --port "\$port" --served-model-name '
+        line: '        --disable-access-log-for-endpoints /metrics'
+        validate: /bin/bash -n %s
+
+    - name: Set the active polling interval on the existing proxy launcher
+      tags: [never, proxy]
+      when:
+        - inventory_hostname in groups.proxy
+        - "'--decoder-route-poll-seconds' not in (active_launcher.content | b64decode)"
+        - "'--decoder-route-max-age' not in (active_launcher.content | b64decode)"
+      ansible.builtin.lineinfile:
+        path: "{{ launch }}"
+        insertafter: '^ *--decoder-route-policy .*--decoder-route-capacity '
+        line: '        --decoder-route-poll-seconds 5 --decoder-route-max-age 8 \'
+        validate: /bin/bash -n %s
+
+    - name: Apply or check local revisions using the image's Git with networking disabled
+      tags: [never, sync, start, check, check_branch]
+      vars:
+        syncing: "{{ 'sync' in ansible_run_tags }}"
+        transfer: "{{ syncing and not (use_local_checkouts | bool) }}"
+      ansible.builtin.command:
+        argv: [docker, run, --rm, -i, --pull=never, --network, none, --entrypoint, /bin/bash,
+               -v, "{{ workspace_root }}:{{ workspace_root }}", -w, "{{ workspace_root }}", "{{ image_id }}", -s]
+        stdin: |
+          set -euo pipefail
+          export GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0
+          {% if transfer %}
+          # All archive checks happen before the first checkout.
+          echo '{{ snapshots.stdout_lines[0].split()[0] }}  run/sources.tar' | sha256sum --check --quiet
+          {% if controller_wheels | bool %}
+          echo '{{ wheel_snapshot.stdout.split()[0] }}  run/wheels.tar' | sha256sum --check --quiet
+          {% endif %}
+          seed=$(mktemp -d)
+          tar -xf run/sources.tar -C "$seed"
+          {% endif %}
+          manifest=$(mktemp)
+          checkout() {
+              local path=$1 name=$2 expected=${3:-} head
+              {% if transfer %}
+              local ref
+              ref=$(git -C "$seed/$name.git" rev-parse --verify HEAD)
+              if [[ ! -e "$path/.git" ]]; then
+                  [[ ! -e "$path" || -z $(ls -A "$path") ]] || { echo "Nonempty checkout $path" >&2; exit 1; }
+                  git init -q "$path"
+              fi
+              {% endif %}
+              [[ -e "$path/.git" ]] || { echo "Missing Git checkout $path" >&2; exit 1; }
+              {% if syncing %}
+              git -C "$path" diff --quiet --ignore-submodules=all &&
+                  git -C "$path" diff --cached --quiet --ignore-submodules=all ||
+                  { echo "Tracked edits in $path. Save them before syncing." >&2; exit 1; }
+              {% endif %}
+              {% if transfer %}
+              if ! git -C "$path" cat-file -e "$ref^{commit}" 2>/dev/null; then
+                  git -C "$path" fetch -q --depth=1 --no-tags --no-recurse-submodules "file://$seed/$name.git" "$ref"
+              fi
+              git -C "$path" checkout -q --detach "$ref"
+              {% endif %}
+              head=$(git -C "$path" rev-parse --verify HEAD)
+              [[ -z $expected || $head == "$expected" ]] || { echo "Wrong Git link in $path" >&2; exit 1; }
+              printf '%s %s\n' "$name" "$head" >> "$manifest"
+          }
+          {% for repo in repositories %}
+          checkout {{ repo.name | quote }} {{ repo.name | quote }}
+          {% endfor %}
+          dep=csrc/third_party/catlass
+          pin=$(git -C vllm-ascend rev-parse --verify "HEAD:$dep")
+          checkout "vllm-ascend/$dep" catlass "$pin"
+          dep=third_party/kvcache-ops
+          pin=$(git -C falcon-kv rev-parse --verify "HEAD:$dep")
+          checkout "falcon-kv/$dep" kvcache-ops "$pin"
+          cat "$manifest"
+          {% if transfer %}
+          cmp "$manifest" "$seed/revisions"
+          {% endif %}
+          {% if not syncing %}
+          test -s run/kv-wheel.rev && test "$(cat run/kv-wheel.rev)" = "$(git -C falcon-kv rev-parse HEAD)" ||
+              { echo 'Falcon-KV wheel is stale. Run sync.' >&2; exit 1; }
+          if [[ -f run/build.revisions ]]; then
+              cmp -s "$manifest" run/build.revisions || { echo 'Checkout changed since build. Run --tags sync.' >&2; exit 1; }
+          else
+              echo 'Legacy build without a manifest' >&2
+          fi
+          {% endif %}
+      register: revisions
+      changed_when: "'sync' in ansible_run_tags"
+
+    - name: Require matching revisions across hosts and the last successful build
+      tags: [never, sync, start, check, check_branch]
+      ansible.builtin.assert:
+        that:
+          - revisions.stdout == hostvars[ansible_play_hosts_all[0]].revisions.stdout
+        success_msg: "{{ revisions.stdout_lines | join(', ') }}{{ ' (legacy build, no manifest)' if 'Legacy build' in revisions.stderr else '' }}"
+        fail_msg: "Revisions differ across hosts or since the last sync. Run --tags sync before starting."
+
+    - name: Create the dedicated container once and reapply THP on each restart
+      tags: [never, sync, start, check]
+      ansible.builtin.shell: |
+        set -euo pipefail
+        root={{ workspace_root | quote }}
+        model={{ model_path | quote }}
+        name={{ container_name | quote }}
+        nic={{ nic_name | default('enp67s0f5') | quote }}
+        test "$(uname -m)" = aarch64
+        test -s "$model/config.json" && test -s "$model/quant_model_description.json" ||
+            { echo "Set model_path to the Ascend ModelSlim checkpoint."; exit 1; }
+        test -s "$model/chat_template.jinja"
+        ip -o -4 addr show dev "$nic" | awk '{print $4}' | cut -d/ -f1 | grep -Fx {{ local_ip | quote }}
+        if ! docker container inspect "$name" >/dev/null 2>&1; then
+            test -s "$root/run/launch.sh"
+            devices=()
+            for dev in /dev/davinci{0..7} /dev/davinci_manager /dev/devmm_svm /dev/hisi_hdc; do
+                test -c "$dev" || { echo "Missing $dev"; exit 1; }
+                devices+=(--device "$dev")
+            done
+            docker run -d --name "$name" --label "falcon.sparse.root=$root" \
+                --env SOC_VERSION={{ npu_soc | default('Ascend910B3') | lower | quote }} \
+                --init --network host --ipc private --shm-size {{ shm_gib | int }}g \
+                --ulimit memlock=-1:-1 --cap-add SYS_ADMIN --cap-add IPC_LOCK \
+                --security-opt apparmor=unconfined "${devices[@]}" \
+                -v /workspace:/workspace -v "$model:$model:ro" -w "$root" \
+                -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+                -v /usr/local/dcmi:/usr/local/dcmi:ro \
+                -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
+                -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
+                -v /etc/hccn.conf:/etc/hccn.conf:ro \
+                {{ image_id | quote }} sleep infinity
+        else
+            docker start "$name" >/dev/null
+        fi
+        docker exec "$name" mount -o remount,size={{ shm_gib | int }}g,huge=always /dev/shm
+        docker exec "$name" findmnt -n -T /dev/shm -o SIZE,OPTIONS
+        docker exec "$name" findmnt -n -T /dev/shm -o OPTIONS | tr ',' '\n' | grep -Fx huge=always ||
+            { echo "The container /dev/shm mount must allow THP (huge=always)."; exit 1; }
+        if grep -Fq '[deny]' /sys/kernel/mm/transparent_hugepage/shmem_enabled; then
+            echo "Host shmem_enabled=deny overrides the LMCache tmpfs THP policy."; exit 1
+        fi
+        docker exec "$name" test -s "$model/quant_model_description.json"
+        docker exec "$name" bash -n "$root/run/launch.sh"
+      args: {executable: /bin/bash}
+
+    - name: Install and compile the selected components
+      tags: [never, sync]
+      vars:
+        offline_wheels: "{{ controller_wheels | bool and not (use_local_checkouts | bool) }}"
+      environment: "{{ {} if offline_wheels else build_environment }}"
+      ansible.builtin.shell: |
+        set -eu
+        log={{ (run_dir ~ '/logs/build.log') | quote }}
+        docker exec -e http_proxy -e https_proxy -e no_proxy -e PIP_INDEX_URL -e PIP_EXTRA_INDEX_URL \
+          {{ container_name | quote }} bash {{ launch | quote }} build \
+          {{ npu_soc | default('Ascend910B3') | quote }} {{ build_jobs | int }} \
+          {{ build_vllm_ascend | bool | int }} {{ build_falcon_kv | bool | int }} \
+          {{ build_falcon_sparse | bool | int }} {{ offline_wheels | int }} >"$log" 2>&1 ||
+          { tail -n 70 "$log"; exit 1; }
+      async: 14400
+      poll: 20
+
+    - name: Verify the installed Python and native interfaces and the shared pool budgets
+      tags: [never, sync, start, check]
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ container_name }}", bash, "{{ launch }}", check]
+      register: checked
+      changed_when: false
+
+    - name: Record revisions only after a successful build and preflight
+      tags: [never, sync]
+      ansible.builtin.copy:
+        content: "{{ revisions.stdout }}\n"
+        dest: "{{ run_dir }}/build.revisions"
+        mode: '0640'
+
+    - name: Show preflight result
+      tags: [never, sync, check]
+      ansible.builtin.debug:
+        var: checked.stdout_lines
+
+    - name: Check all listener ports before launching any rank
+      tags: [never, start]
+      vars:
+        control_base: "{{ remote_fill_port | int + groups.decode_nodes.index(inventory_hostname) * (local_instances | int) if inventory_hostname in groups.decode_nodes else 0 }}"
+      ansible.builtin.wait_for:
+        host: "{{ local_ip }}"
+        port: "{{ item }}"
+        state: stopped
+        timeout: 3
+      loop: >-
+        {{ (range(service_port | int, (service_port | int) + (local_instances | int)) | list)
+          + ([8080] if inventory_hostname in groups.proxy else [])
+          + ([58888] if inventory_hostname in groups.mooncake_master and manage_mooncake_master | bool else [])
+          + (range(control_base | int, control_base | int + local_instances | int) | list if node_kind == 'D' else [])
+          + ([dp_rpc_port | int] if local_ip in [hostvars[groups.prefill_nodes[0]].local_ip,
+             hostvars[groups.decode_nodes[0]].local_ip] else []) }}
+
+    - name: Start one Mooncake master
+      tags: [never, start]
+      when: inventory_hostname in groups.mooncake_master and manage_mooncake_master | bool
+      ansible.builtin.command:
+        argv: [docker, exec, -d, "{{ container_name }}", bash, "{{ launch }}", master]
+
+    - name: Check the master from both roles
+      tags: [never, start]
+      ansible.builtin.wait_for:
+        host: "{{ master_ip }}"
+        port: 58888
+        timeout: 60
+
+    - name: Discard the previous launcher identity before asynchronous startup
+      tags: [never, start]
+      ansible.builtin.file:
+        path: "{{ run_dir }}/models.pid"
+        state: absent
+
+    - name: Launch every local rank before waiting for any model
+      tags: [never, start]
+      ansible.builtin.command:
+        argv: [docker, exec, -d, "{{ container_name }}", bash, "{{ launch }}", models]
+
+    - name: Gate the proxy on model readiness and decoder placement
+      tags: [never, start]
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ container_name }}", bash, "{{ launch }}", ready, "{{ startup_timeout | default(4200) }}"]
+      async: "{{ (startup_timeout | default(4200) | int) + 180 }}"
+      poll: 10
+      changed_when: false
+
+    - name: Restart the proxy only after client traffic has drained
+      tags: [never, proxy]
+      when: inventory_hostname in groups.proxy and restart_proxy | bool
+      block:
+        - name: Refuse to restart a busy proxy
+          ansible.builtin.uri:
+            url: "http://{{ proxy_ip }}:8080/stats"
+            use_proxy: false
+            timeout: 5
+          register: proxy_load
+          failed_when: proxy_load.status != 200 or (proxy_load.json.request_num | default(-1) | int) != 0
+
+        - name: Stop the current proxy
+          ansible.builtin.command:
+            argv: [docker, exec, "{{ container_name }}", bash, "{{ launch }}", stop, proxy]
+
+        - name: Wait for the old listener to close
+          ansible.builtin.wait_for:
+            host: "{{ proxy_ip }}"
+            port: 8080
+            state: stopped
+            timeout: 10
+
+    - name: Start the placement-aware Falcon proxy on the inventory proxy host
+      tags: [never, start, proxy]
+      when: inventory_hostname in groups.proxy and ('start' in ansible_run_tags or restart_proxy | bool)
+      ansible.builtin.command:
+        argv: [docker, exec, -d, "{{ container_name }}", bash, "{{ launch }}", proxy]
+
+    - name: Verify proxy sees four prefiller and eight decoder endpoints
+      tags: [never, start, status, proxy]
+      when: inventory_hostname in groups.proxy and ('proxy' not in ansible_run_tags or restart_proxy | bool)
+      ansible.builtin.uri:
+        url: "http://{{ proxy_ip }}:8080/healthcheck"
+        use_proxy: false
+        timeout: 5
+      register: health
+      until: >-
+        health.status == 200 and health.json.status == 'ok' and
+        health.json.prefill_instances == 4 and health.json.decode_instances == 8
+      retries: 30
+      delay: 2
+
+    - name: Show live model endpoints
+      tags: [never, status]
+      ansible.builtin.uri:
+        url: "http://{{ local_ip }}:{{ item }}/health"
+        use_proxy: false
+        timeout: 5
+      loop: "{{ range(service_port | int, (service_port | int) + (local_instances | int)) | list }}"
+
+    - name: Read native vLLM metrics on each local DP endpoint
+      tags: [never, status]
+      ansible.builtin.command:
+        argv: [python3, '-', "{{ local_ip }}", "{{ service_port }}", "{{ local_instances }}"]
+        stdin: |
+          import sys, urllib.request
+          http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          names = ("num_requests_running", "num_requests_waiting", "kv_cache_usage_perc",
+                   "generation_tokens_total", "num_preemptions_total")
+          for port in range(int(sys.argv[2]), int(sys.argv[2])+int(sys.argv[3])):
+              with http.open(f"http://{sys.argv[1]}:{port}/metrics", timeout=5) as r:
+                  lines = r.read().decode().splitlines()
+              for key in names:
+                  values = [row.split()[1] for row in lines
+                            if row.split("{",1)[0].split(" ",1)[0] == "vllm:"+key]
+                  if values:
+                      print(port, key, *values)
+      changed_when: false
+      register: metrics
+
+    - name: Show running, waiting, KV usage, generated tokens and preemptions
+      tags: [never, status]
+      ansible.builtin.debug:
+        var: metrics.stdout_lines
+
+    - name: Estimate an empty pool using the live context limits, pool sizes and plugin allocator
+      tags: [never, capacity, test_1m]
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - "{{ container_name }}"
+          - bash
+          - "{{ launch }}"
+          - capacity
+          - "{{ 1048574 if 'test_1m' in ansible_run_tags else bench_input_tokens | int }}"
+          - "{{ 2 if 'test_1m' in ansible_run_tags else bench_output_tokens | int }}"
+          - "{{ ('test_1m' in ansible_run_tags) | int }}"
+      changed_when: false
+      register: capacity
+
+    - name: Report the fit per DP instance
+      tags: [never, capacity, test_1m]
+      ansible.builtin.debug:
+        var: capacity.stdout_lines
+
+    - name: Run the 60K benchmark through the proxy
+      tags: [never, test_60k]
+      when: inventory_hostname in groups.test_client
+      block:
+        - name: Name this run
+          ansible.builtin.set_fact:
+            bench_id: "falcon-{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}"
+
+        - name: Measure TTFT, TPOT, inter-token latency and throughput
+          ansible.builtin.command:
+            argv: [docker, exec, "{{ container_name }}", bash, "{{ launch }}", test_60k,
+                   "{{ bench_id }}", "{{ bench_prompts | default(288) | int }}",
+                   "{{ bench_concurrency | default(96) | int }}", "{{ bench_input_tokens | int }}",
+                   "{{ bench_output_tokens | int }}", "{{ bench_seed | default(1) | int }}"]
+          async: 14400
+          poll: 20
+
+        - name: Fetch the result JSON and console log to the controller
+          ansible.builtin.fetch:
+            src: "{{ run_dir }}/results/{{ bench_id }}.{{ item }}"
+            dest: "{{ playbook_dir }}/results/"
+            flat: true
+          loop: [json, log]
+
+    - name: Send a cold 16K input and a repeat, or one validated 1M request
+      tags: [never, smoke, test_1m]
+      when: inventory_hostname in groups.test_client
+      ansible.builtin.command:
+        argv: [python3, '-', "http://{{ proxy_ip }}:8080/v1/completions", "{{ served_model_name }}",
+               "{{ ('test_1m' in ansible_run_tags) | int }}"]
+        stdin: |
+          import json, secrets, sys, time, urllib.request
+          http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          length, output, repeats = (1048574, 2, 1) if int(sys.argv[3]) else (16384, 16, 2)
+          ids = [1000 + secrets.randbelow(5000) for _ in range(32)] + [2000] * (length - 32)
+          data = json.dumps(dict(model=sys.argv[2], prompt=ids, add_special_tokens=False,
+                                 max_tokens=output, ignore_eos=True, temperature=0, stream=False)).encode()
+          for i in range(repeats):
+              req = urllib.request.Request(sys.argv[1], data, {"Content-Type": "application/json"})
+              t = time.monotonic()
+              with http.open(req, timeout=6500) as response:
+                  result = json.load(response)
+              usage = result.get("usage", {})
+              print("attempt", i + 1, "seconds", round(time.monotonic()-t, 3), "usage", usage)
+              if usage.get("completion_tokens") != output or usage.get("prompt_tokens") != len(ids):
+                  sys.exit("Unexpected response " + str(result.get("error", "check proxy and model logs")))
+      register: smoke
+      changed_when: false
+
+    - name: Show response usage and elapsed time
+      tags: [never, smoke, test_1m]
+      when: inventory_hostname in groups.test_client
+      ansible.builtin.debug:
+        var: smoke.stdout_lines

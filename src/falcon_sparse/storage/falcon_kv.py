@@ -2,12 +2,27 @@
 # SPDX-FileCopyrightText: Copyright contributors to the Falcon Sparse project
 """Falcon-KV boundary. Keep storage imports out of plugin discovery and policy."""
 
+import os
 from dataclasses import replace
 
 from falcon_sparse.config import BLOCK, indexer_ids
 from falcon_sparse.core.allocator import Tables
 from falcon_sparse.core.policy import Rejected
 from falcon_sparse.core.transfers import LoadKey
+
+
+def bootstrap_prefill(worker):
+    """Register independent local P views before the initial HBM snapshot."""
+    if "_FALCON_STARTUP_SLAB" not in os.environ:
+        return None
+
+    from lmcache.integration.vllm.utils import lmcache_get_or_create_config
+    from lmcache.v1.slab_startup import register_worker
+
+    return register_worker(
+        lmcache_get_or_create_config(),
+        worker.rank % worker.parallel_config.tensor_parallel_size == 0,
+    )
 
 
 def bootstrap_decoder(worker):

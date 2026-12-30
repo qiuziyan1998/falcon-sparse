@@ -78,6 +78,14 @@ class _Attention:
                 self.layer_name, topk_indices, batch, published
             )
             runtime.pipeline.prefetch(self.layer_name, batch)
+        else:
+            exchange = attn_metadata.falcon_exchange
+            if exchange is not None:
+                ql_nope = exchange.queries(ql_nope)
+                q_pe = exchange.queries(q_pe)
+                topk_indices = exchange.indices(topk_indices)
+                actual_seq_lengths_query = exchange.ends
+                actual_seq_lengths_key = exchange.lengths
         result = super()._execute_sparse_flash_attention_process(
             ql_nope,
             q_pe,
@@ -88,8 +96,12 @@ class _Attention:
             actual_seq_lengths_key,
             block_table=block_table,
         )
-        if self._falcon.prefill and runtime.worker is not None:
-            runtime.worker.after_attention(self.layer_name)
+        if self._falcon.prefill:
+            if runtime.worker is not None:
+                runtime.worker.after_attention(self.layer_name)
+            if exchange is not None:
+                del ql_nope, q_pe
+                result = exchange.restore(result)
         return result
 
 

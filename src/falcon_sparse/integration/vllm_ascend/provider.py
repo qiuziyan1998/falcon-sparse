@@ -96,7 +96,9 @@ class Provider:
     @staticmethod
     def bootstrap(worker):
         if options_for(worker.vllm_config).prefill:
-            return None
+            from falcon_sparse.storage.falcon_kv import bootstrap_prefill
+
+            return bootstrap_prefill(worker)
         from falcon_sparse.storage.falcon_kv import bootstrap_decoder
 
         return bootstrap_decoder(worker)

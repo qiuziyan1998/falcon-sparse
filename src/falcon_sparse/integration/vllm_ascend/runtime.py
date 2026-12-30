@@ -8,7 +8,7 @@ from dataclasses import replace
 import numpy as np
 import torch
 
-from falcon_sparse.config import BLOCK, indexer_ids
+from falcon_sparse.config import BLOCK, TOPK, indexer_ids
 from falcon_sparse.runtime.staging import Staging
 
 
@@ -131,6 +131,23 @@ class Runtime:
         k = len(index_positions)
         stage.slots[:, :k].copy_(slot_ids(stage.pages, stage.by_token[:k], index_positions))
 
+        exchange = None
+        # Only live, unpadded prefill metadata owns these temporary lengths.
+        # Captures and padded dummy passes keep the engine's fixed views.
+        if (
+            g.options.prefill_query_parallel
+            and inputs is not None
+            and t >= TOPK
+            and main.num_actual_tokens == t
+        ):
+            from vllm.distributed.parallel_state import get_tp_group
+
+            from falcon_sparse.backends.ascend.prefill import PrefillExchange
+
+            group = get_tp_group()
+            if group.world_size > 1:
+                exchange = PrefillExchange(group, t, main.cum_query_lens, main.seq_lens)
+
         # Only distinct physical views need separate metadata objects.
         views = {}
         for name in g.main:
@@ -146,6 +163,7 @@ class Runtime:
                 m.block_table = stage.main[bank, :n]
                 if g.options.prefill:
                     m.slot_mapping = stage.slots[bank, :t]
+                    m.falcon_exchange = exchange
                 elif g.options.dcp > 1:
                     m.dcp_context = replace(
                         base.dcp_context, block_table=m.block_table, seq_lens=lengths

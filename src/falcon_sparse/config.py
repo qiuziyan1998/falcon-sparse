@@ -32,6 +32,7 @@ class Options:
     require_prefix: bool = False
     free_slot_first: bool = False
     indexer_bundle_factor: int | Literal["auto"] = 1
+    prefill_query_parallel: bool = False
     plan: QueryPlan = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -49,6 +50,10 @@ class Options:
             raise ValueError("indexer_bundle_factor must be a positive integer or 'auto'")
         if self.prefill and factor != 1:
             raise ValueError("indexer_bundle_factor applies only to the decoder")
+        if type(self.prefill_query_parallel) is not bool or (
+            self.prefill_query_parallel and not self.prefill
+        ):
+            raise ValueError("prefill_query_parallel is a boolean prefiller option")
         if self.prefill:
             if self.dcp != 1 or self.banks != 4 or self.sharded or self.require_prefix:
                 raise ValueError("Falcon prefill uses DCP1, four banks and a replicated indexer")
@@ -83,6 +88,8 @@ class Options:
         )
         if self.indexer_bundle_factor != 1:
             signature += ("grouped-v1", self.indexer_bundle_factor)
+        if self.prefill_query_parallel:
+            signature += ("prefill-query-parallel",)
         return signature
 
 

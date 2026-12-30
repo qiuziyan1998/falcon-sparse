@@ -23,4 +23,5 @@ def options_for(config) -> Options:
         require_prefix=prefix,
         free_slot_first=extra.get("free_slot_first", False),
         indexer_bundle_factor=extra.get("indexer_bundle_factor", 1),
+        prefill_query_parallel=extra.get("prefill_query_parallel", False),
     )

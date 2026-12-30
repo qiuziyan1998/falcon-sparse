@@ -33,6 +33,9 @@ class Options:
     free_slot_first: bool = False
     indexer_bundle_factor: int | Literal["auto"] = 1
     prefill_query_parallel: bool = False
+    # Decode-only temporal pool. All DSA layers use one physical bundle and
+    # reuse it after the previous layer has completed its attention read.
+    shared_layer_pool: bool = False
     plan: QueryPlan = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -54,11 +57,19 @@ class Options:
             self.prefill_query_parallel and not self.prefill
         ):
             raise ValueError("prefill_query_parallel is a boolean prefiller option")
+        if type(self.shared_layer_pool) is not bool:
+            raise ValueError("shared_layer_pool must be boolean")
         if self.prefill:
             if self.dcp != 1 or self.banks != 4 or self.sharded or self.require_prefix:
                 raise ValueError("Falcon prefill uses DCP1, four banks and a replicated indexer")
         elif self.banks != 1 or (self.sharded and self.dcp == 1):
             raise ValueError("Request sharding requires DCP>1. Decode has no rotating banks")
+        if self.shared_layer_pool and (
+            self.prefill or self.indexer_bundle_factor != 1
+        ):
+            raise ValueError(
+                "shared_layer_pool is decode-only and requires indexer_bundle_factor=1"
+            )
 
         plan = QueryPlan.build(self.spec_tokens, TOPK, BLOCK, prefill=self.prefill)
         object.__setattr__(self, "plan", plan)
@@ -86,6 +97,8 @@ class Options:
             self.banks,
             self.free_slot_first,
         )
+        if self.shared_layer_pool:
+            signature += ("temporal-layer-pool",)
         if self.indexer_bundle_factor != 1:
             signature += ("grouped-v1", self.indexer_bundle_factor)
         if self.prefill_query_parallel:
@@ -178,6 +191,11 @@ class Geometry:
     def _build_backing(self, layout: DSASharedBlockLayout) -> _Backing:
         stride = layout.bundle_page_size_bytes
         if self.options.prefill:
+            return ((self.main + self.index, stride + layout.scale_bytes_per_bundle),)
+        if self.options.shared_layer_pool:
+            # One bundle contains the current layer's latent and indexer pages.
+            # Every layer aliases this backing and is advanced only after the
+            # previous layer's attention read has completed.
             return ((self.main + self.index, stride + layout.scale_bytes_per_bundle),)
         names = set(self.index)
         spare = (n for n in self.main if self.sibling(n) not in names)

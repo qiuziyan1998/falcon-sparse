@@ -101,7 +101,7 @@ class FalconCacheConfig(KVCacheConfig):
             len(g.index),
             len(g.c8),
             g.options.banks,
-            details,
+            details + (" temporal_layer_pool=1" if g.options.shared_layer_pool else ""),
         )
 
 

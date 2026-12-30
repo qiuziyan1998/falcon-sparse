@@ -71,6 +71,36 @@ def test_grouping_policy_is_decoder_only_and_never_overcommits_regions():
     assert dense.backing() == replace(base, main=dense.main).backing()
 
 
+def test_temporal_layer_pool_aliases_all_decoder_layers_once():
+    opts = Options("decode", 8, 1, "request", shared_layer_pool=True)
+    g = Geometry(opts, tuple(f"layers.{i}.attn" for i in range(8)),
+                 tuple(f"layers.{i}.indexer.k_cache" for i in range(2)),
+                 frozenset())
+    assert g.backing() == ((g.main + g.index, g.layout(1).bundle_page_size_bytes),)
+    assert g.payload_bytes(0) == g.layout(1).bundle_page_size_bytes
+    assert g.payload_bytes(32) < replace(g, options=replace(opts, shared_layer_pool=False)).payload_bytes(32)
+
+
+def test_temporal_layer_pool_rejects_prefill_and_grouped_indexer():
+    with pytest.raises(ValueError, match="decode-only"):
+        Options("prefill", 1, 1, shared_layer_pool=True, banks=4)
+    with pytest.raises(ValueError, match="indexer_bundle_factor"):
+        Options("decode", 8, 1, "request", shared_layer_pool=True, indexer_bundle_factor=2)
+
+
+def test_temporal_layer_pool_keeps_c8_scale_sidecar_once():
+    names = tuple(f"layers.{i}.attn" for i in range(4))
+    index = tuple(Geometry.sibling(name) for name in names[:2])
+    g = Geometry(
+        Options("decode", 4, 1, "request", shared_layer_pool=True),
+        names,
+        index,
+        frozenset(index),
+    )
+    stride = g.layout(1).bundle_page_size_bytes + g.layout(1).scale_bytes_per_bundle
+    assert g.backing() == ((g.main + g.index, stride),)
+
+
 @pytest.mark.parametrize("layers,c8,bf16,factor", [(79, 21, 1, 3), (79, 14, 8, 2), (60, 5, 5, 4)])
 def test_mixed_packing_depends_on_physical_precision_and_draft(layers, c8, bf16, factor):
     names = tuple(f"layers.{i}.attn" for i in range(layers))

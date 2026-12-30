@@ -430,3 +430,12 @@ rounds and reversed run order. Small samples are a screening test.
 Use the same model, tokenizer, quantization, TP/DCP/DP/EP topology,
 MTP, cache sizing, HCCL mode, logging and profiling state on both builds.
 Collect the cold-start and steady-state evidence listed in [AUDIT.md](AUDIT.md).
+
+## Temporal decoder layer pool
+
+Set `VLLM_ASCEND_DSA_SHARED_LAYER_POOL=1` to make decoder DSA layers reuse one
+physical bundle per logical block. Use this only with compact resident decode,
+`VLLM_ASCEND_DSA_SHRINK_LATENT=2`, and
+`LMCACHE_DECODE_WINDOW_SAVE_WINDOW_SIZE=0`. Keep prefill and layerwise P-node
+processes on the existing layout, keep `VLLM_ASCEND_DSA_SHARED_POOL=1`, and
+keep `indexer_bundle_factor=1`. The default remains the per-layer allocation.

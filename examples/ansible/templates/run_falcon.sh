@@ -2,6 +2,7 @@
 # Rendered by cluster-run.yml. This is the one place to edit inference flags.
 set -eo pipefail
 {% set p = node_kind == 'P' %}
+{% set original = four_repo_runtime | default(false) | bool %}
 {% set peers = groups.prefill_nodes if p else groups.decode_nodes %}
 root={{ workspace_root | quote }}
 model={{ model_path | quote }}
@@ -28,7 +29,7 @@ p_tokens={{ prefill_token_budget | default(16384) | int }}
 # Shorter requests can share the pool up to p_seqs.
 p_kv_gib={{ prefill_kv_cache_gib | default(8) | int }}
 d_seqs=12
-d_tokens={{ decode_token_budget | default(256) | int }}
+d_tokens={{ decode_token_budget | default(32 if original else 256) | int }}
 gpu_util=0.93
 # One draft gives two query tokens per request. Graph sizes here are token counts.
 graphs='{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[2,4,8,12,16,24]}'
@@ -116,8 +117,8 @@ export HCCL_IF_IP="$local_ip" HCCL_SOCKET_IFNAME="$nic"
 export GLOO_SOCKET_IFNAME="$nic" TP_SOCKET_IFNAME="$nic"
 # Ascend A2, CANN 9.3. Keep the communication and allocator modes paired with HIXL.
 export TASK_QUEUE_ENABLE=1 HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=256
-export HCCL_INTRA_ROCE_ENABLE=1 PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
-export OMP_PROC_BIND=false OMP_NUM_THREADS=8
+export HCCL_INTRA_ROCE_ENABLE=1 PYTORCH_NPU_ALLOC_CONF=expandable_segments:{{ 'True' if original else 'False' }}
+export OMP_PROC_BIND=false OMP_NUM_THREADS={{ 10 if original else 8 }}
 export VLLM_ENGINE_READY_TIMEOUT_S=3600 VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=90
 export VLLM_LOG_STATS_INTERVAL=1 PD_SERVING_PERF=1
 export LMCACHE_CONFIG_FILE="$run/lmcache.yaml"
@@ -143,6 +144,18 @@ slot_env() {
     # VLLM_PORT reserves a process-local range, separate from the HTTP and DP RPC ports.
     export VLLM_PORT=$((47100 + 100 * slot))
     export LMCACHE_LMCACHE_INSTANCE_ID="$instance"
+    # LMCache uses the base for the scheduler and adds 1 + TP rank for workers.
+    export LMCACHE_INTERNAL_API_SERVER_PORT_START=$((6999 + 100 * slot))
+{% if original %}
+    # Mooncake client-server mode rejects the old nonzero ASCEND_BUFFER_POOL.
+    export CPU_AFFINITY_CONF=1
+    export ASCEND_AGGREGATE_ENABLE=1 ASCEND_TRANSPORT_PRINT=1 ACL_OP_INIT_MODE=1
+    export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+    # Keep Mooncake logging separate from vLLM throughput statistics.
+    export MC_LOG_LEVEL=INFO MC_LOG_DIR="$run/logs/mooncake"
+    export GLOG_alsologtostderr=1 GLOG_minloglevel=1
+    mkdir -p "$MC_LOG_DIR"
+{% endif %}
     export VLLM_CACHE_ROOT="$run/cache/$instance/vllm" TRITON_CACHE_DIR="$run/cache/$instance/triton"
     export TMPDIR="/tmp/fs-${role}$rank"
     mkdir -p "$TMPDIR" "$VLLM_CACHE_ROOT" "$TRITON_CACHE_DIR"
@@ -157,7 +170,8 @@ serve_rank() {
         connector='{"kv_connector":"FalconPrefillConnector","kv_role":"kv_producer",
           "kv_connector_module_path":"falcon_sparse.integration.vllm.connector",
           "kv_load_failure_policy":"fail","engine_id":"'"$instance"'",
-          "kv_connector_extra_config":{"banks":4}}'
+          "kv_connector_extra_config":{"banks":4,
+          "prefill_query_parallel":{{ prefill_query_parallel | default(true) | bool | lower }}}}'
         if (( p_kv_gib > 0 )); then
             opts+=(--kv-cache-memory-bytes "$((p_kv_gib << 30))")
         fi
@@ -177,7 +191,7 @@ serve_rank() {
           "kv_load_failure_policy":"fail","engine_id":"'"$instance"'",
           "kv_connector_extra_config":{"indexer_layout":"request","require_prefix":true,
           "indexer_bundle_factor":{{ '"auto"' if indexer_bundle_factor | default('auto') == 'auto' else indexer_bundle_factor | int }},
-          "free_slot_first":{{ free_slot_first | default(false) | bool | lower }}}}'
+          "free_slot_first":{{ free_slot_first | default(original) | bool | lower }}}}'
         opts=(--max-num-seqs "$d_seqs" --max-num-batched-tokens "$d_tokens"
               --additional-config '{"scheduler_config":{"recompute_scheduler_enable":true}}'
               --compilation-config "$graphs"
@@ -190,7 +204,8 @@ serve_rank() {
             "torch_profiler_with_stack":false,"torch_profiler_with_memory":false,"ignore_frontend":true}')
 {% endif %}
     # Each HTTP backend runs one externally balanced DP rank. EP spans TP x DP in its own role.
-    local -a cmd=(vllm serve "$model"
+    # One launcher per TP group prepares its CPU slab while vLLM initializes.
+    local -a cmd=("$venv/bin/python" -m falcon_sparse.serve vllm serve "$model"
         --host "$local_ip" --port "$port" --served-model-name "$served"
         --disable-access-log-for-endpoints /metrics
         --tensor-parallel-size "$tp" --decode-context-parallel-size "$dcp"

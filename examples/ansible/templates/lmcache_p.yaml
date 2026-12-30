@@ -10,16 +10,17 @@ save_unfull_chunk: true
 save_full_chunk_in_decode: false
 save_decode_cache: false
 py_enable_gc: false
-internal_api_server_enabled: false
+internal_api_server_enabled: {{ enable_lmcache_internal_api | default(false) | bool | lower }}
+internal_api_server_host: "{{ local_ip }}"
 
 # A private slab per DP rank, shared within its TP group.
 enable_shared_cpu_cache: true
 shared_cpu_cache_strict: true
 shared_cpu_cache_passive_writable: true
-shared_cpu_cache_numa_policy: first_touch
+shared_cpu_cache_numa_policy: interleave
 lookup_timeout_ms: 30000
 blocking_timeout_secs: 120
-experimental_sampled_layerwise_lookup: false
+experimental_sampled_layerwise_lookup: {{ sampled_lookup | default(four_repo_runtime | default(false)) | bool | lower }}
 pin_timeout_sec: 2700
 store_async: true
 store_async_max_queue_size: 2

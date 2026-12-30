@@ -56,7 +56,7 @@
     controller_wheels: true  # Download the image's seven supplemental ARM64 wheels once.
     build_environment: {} # Optional package index/proxy for the wheel download.
     restart_proxy: false
-    proxy_ref: 107e11418f8685dcad73a6327ecbfa4f0fd8a50a
+    proxy_ref: ebb82d94b76798c4c43bb21a211079bb15457abc
     proxy_helpers: [decoder_routing, load_balance_proxy_server_enhanced, pd_serving_perf, profile_routes, remote_fill_placement, vllm_token_counter]
     repositories:
       - name: vllm
@@ -67,10 +67,10 @@
         ref: 7b5e413b8ec465a822e87c3edf5e7d0c0b799d7f
       - name: falcon-kv
         url: https://github.com/qiuziyan1998/falcon-kv.git
-        ref: 814afc760f6de85bba2266645b2cb9baf170bbfb
+        ref: 08f89748725d80f6d87e793561e42628d1492ef7
       - name: falcon-sparse
         url: https://github.com/qiuziyan1998/falcon-sparse.git
-        ref: 94500a692bc2aafabb0cd132088b0645c6e905ea
+        ref: fc4693915740c8eaeb7eb8120438ec30214588f3
 
     # All four hosts are Ascend910B3. Override npu_soc only for a different device.
     build_jobs: 12
@@ -862,7 +862,7 @@
         success_msg: "{{ revisions.stdout_lines | join(', ') }}{{ ' (legacy build, no manifest)' if 'Legacy build' in revisions.stderr else '' }}"
         fail_msg: "Revisions differ across hosts or since the last sync. Run --tags sync before starting."
 
-    - name: Create the dedicated container once and reapply THP on each restart
+    - name: Create the dedicated container and restore THP and NUMA placement
       tags: [never, sync, start, check]
       ansible.builtin.shell: |
         set -euo pipefail
@@ -897,7 +897,15 @@
         else
             docker start "$name" >/dev/null
         fi
-        docker exec "$name" mount -o remount,size={{ shm_gib | int }}g,huge=always /dev/shm
+        # Apply the policy to the private container tmpfs. Docker can block
+        # set_mempolicy even when the mount allows THP.
+        policy=default
+        if grep -Eq '^shared_cpu_cache_numa_policy:[[:space:]]+interleave([[:space:]]|$)' "$root/run/lmcache.yaml"; then
+            nodes=$(docker exec "$name" cat /proc/self/status | awk '$1 == "Mems_allowed_list:" {print $2}')
+            [[ $nodes =~ ^[0-9,-]+$ ]] || { echo "Missing container NUMA nodes"; exit 1; }
+            policy=interleave:$nodes
+        fi
+        docker exec "$name" mount -o "remount,size={{ shm_gib | int }}g,huge=always,mpol=$policy" /dev/shm
         docker exec "$name" findmnt -n -T /dev/shm -o SIZE,OPTIONS
         docker exec "$name" findmnt -n -T /dev/shm -o OPTIONS | tr ',' '\n' | grep -Fx huge=always ||
             { echo "The container /dev/shm mount must allow THP (huge=always)."; exit 1; }

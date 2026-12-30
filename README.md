@@ -160,9 +160,49 @@ storage and intra-host RoCE are enabled. Rebuild Falcon-KV after changing
 the registration code or the native kernel build flags.
 Set D's `remote_fill_control_host` and `remote_fill_control_advertise_host`
 to a reachable private address if Mooncake uses loopback. The advertised
-control address must be routable. If Docker blocks `get_mempolicy`, use
-`shared_cpu_cache_numa_policy: first_touch` for a functional test. Measure
-production NUMA placement separately.
+control address must be routable.
+
+The [four-host deployment](examples/ansible/cluster-run.yml) keeps the shared CPU
+cache interleaved across the container's allowed memory nodes. It mounts that
+container's private tmpfs with `huge=always` and the matching interleave policy.
+This works even when Docker restricts `set_mempolicy`. Check the actual page
+distribution in the workers' `/proc/<pid>/numa_maps` under load. The kernel may
+fall back to another node when a node is short of free pages.
+
+The four-host launcher uses `python -m falcon_sparse.serve vllm serve ...` with
+`LMCACHE_CONFIG_FILE` set. It prepares one shared CPU slab per local TP group
+during initialization. Each worker registers a view on its own device. The
+decoder storage service still owns the slab and its readiness gate. Rebuild the
+Falcon-KV wheel for this launcher. Plain `vllm serve` uses the original startup
+order.
+
+On the TP4 prefiller, the launcher sets `prefill_query_parallel: true` in the
+connector options. The plugin defaults to false outside this example. For
+large prefill steps, TP ranks exchange query rows so each rank runs attention
+with all heads on its own rows. They send the outputs back before projection.
+The four banks, Top-K selection and P/D page format stay unchanged. Short
+requests and prefix hits with fewer than 2,048 query rows keep the original
+layout. Compare with `-e prefill_query_parallel=false` when rendering a stopped
+deployment, or run the operator and communication comparison with
+`torchrun --standalone --nproc-per-node=4 tools/benchmark_prefill_exchange.py`.
+
+For an A/B run with the earlier four-repository runtime settings, render
+with `-e four_repo_runtime=true`. This restores the original CPU affinity
+and ten OpenMP threads, expandable NPU allocations, Ascend aggregation and
+operator settings, long-context override, Mooncake logging, sampled
+layerwise lookup, free-slot-first replacement and the 32-token decoder
+budget. The ordinary v0.34 defaults remain eight threads, fixed segments,
+full lookup, ordinary replacement and a 256-token decoder budget.
+`decode_token_budget`, `free_slot_first` and `sampled_lookup` can each
+override the preset. The total number of decoder slots stays at 48 per host.
+Leave `ASCEND_BUFFER_POOL` unset. Mooncake client-server mode rejects the
+older `4:8` setting when installing the Ascend transfer engine.
+
+The profiler (`-e enable_profiler=true`) and LMCache internal API
+(`-e enable_lmcache_internal_api=true`) remain explicit choices. The API
+uses the inventory IP and base port `6999 + 100 × local_slot`. Limit access
+to trusted clients. Pass the same extra variables each time you render
+or synchronize the templates.
 
 ```bash
 cd "$F"

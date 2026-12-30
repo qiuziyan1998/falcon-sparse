@@ -51,6 +51,7 @@
     # Export FALCON_GITHUB_TOKEN on the controller or use its Git credential helper.
     # -e source_ref=feat/falcon-sparse-offload follows that branch in all four repos.
     # -e use_local_checkouts=true instead verifies existing managed-host checkouts.
+    github_token: "{{ lookup('env', 'FALCON_GITHUB_TOKEN') }}"
     use_local_checkouts: false
     git_environment: {}   # Optional controller-only proxy environment from Ansible Vault.
     controller_wheels: true  # Download the image's seven supplemental ARM64 wheels once.
@@ -604,7 +605,11 @@
             mode: '0700'
 
         - name: Fetch the pinned proxy and, on full sync, the model repositories
-          environment: "{{ git_environment }}"
+          environment: >-
+            {{ (git_environment | default({})) | combine(
+              {'FALCON_GITHUB_TOKEN': (github_token | default('', true))},
+              recursive=True
+            ) }}
           ansible.builtin.shell: |
             set -euo pipefail
             umask 077
@@ -617,7 +622,11 @@
             resolve() {
                 local name=$1 url=$2 ref=$3 bare="$PWD/$1.git" sha
                 local -a auth=()
-                if [[ "$url" == https://github.com/* && -n "${FALCON_GITHUB_TOKEN:-}" ]]; then
+                if [[ "$url" == https://github.com/* ]]; then
+                    if [[ -z "${FALCON_GITHUB_TOKEN:-}" ]]; then
+                        echo "GitHub authentication is required for $name. Export FALCON_GITHUB_TOKEN or pass -e github_token=YOUR_PAT." >&2
+                        return 1
+                    fi
                     auth=(-c credential.helper= -c 'credential.https://github.com.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$FALCON_GITHUB_TOKEN"; fi; }; f')
                 fi
                 if [[ ! -d "$bare" ]]; then git init -q --bare --template= "$bare"; fi

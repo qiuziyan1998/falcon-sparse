@@ -48,10 +48,24 @@
 
     # The controller resolves branches once, caches Git objects privately and
     # distributes only the selected revisions over the inventory SSH connections.
-    # Sync prompts for a PAT unless FALCON_GITHUB_TOKEN or -e github_token is set.
+    # Set FALCON_GITHUB_TOKEN or store a raw PAT in .github-token beside this file.
     # -e source_ref=feat/falcon-sparse-offload follows that branch in all four repos.
     # -e use_local_checkouts=true instead verifies existing managed-host checkouts.
-    github_token: "{{ lookup('env', 'FALCON_GITHUB_TOKEN') }}"
+    github_token_file: "{{ playbook_dir }}/.github-token"
+    github_auth_file: "{{ playbook_dir }}/github-auth.yml"
+    github_token: >-
+      {{
+        lookup('env', 'FALCON_GITHUB_TOKEN')
+        or (
+          lookup('file', github_token_file)
+          if (lookup('fileglob', github_token_file) | length > 0)
+          else (
+            (lookup('file', github_auth_file) | from_yaml).github_token
+            if (lookup('fileglob', github_auth_file) | length > 0)
+            else ''
+          )
+        )
+      }}
     use_local_checkouts: false
     git_environment: {}   # Optional controller-only proxy environment from Ansible Vault.
     controller_wheels: true  # Download the image's seven supplemental ARM64 wheels once.
@@ -78,15 +92,6 @@
     build_vllm_ascend: true
     build_falcon_kv: true
     build_falcon_sparse: true
-  vars_prompt:
-    - name: github_token_prompt
-      prompt: "GitHub Personal Access Token for source sync (hidden)"
-      private: true
-      when:
-        - "'sync' in ansible_run_tags"
-        - not (use_local_checkouts | bool)
-        - not (github_token | default('') | length)
-
   tasks:
     - name: Validate the two independent EP16 groups
       tags: [always]
@@ -615,10 +620,7 @@
         - name: Fetch the pinned proxy and, on full sync, the model repositories
           environment: >-
             {{ (git_environment | default({})) | combine(
-              {'FALCON_GITHUB_TOKEN': (
-                (github_token | default('', true)) or
-                (github_token_prompt | default('', true))
-              )},
+              {'FALCON_GITHUB_TOKEN': (github_token | default('', true))},
               recursive=True
             ) }}
           ansible.builtin.shell: |

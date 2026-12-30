@@ -10,6 +10,7 @@ import pytest
 from test_manager import EngineOptions, cache, request
 from vllm.config import CacheConfig, KVTransferConfig, SchedulerConfig
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.engine import FinishReason
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
@@ -44,6 +45,9 @@ class Scripted:
     def lookup(self, req, tokens, settings, generation):
         self.calls.append((req, len(tokens), generation))
         return next(self.hits)
+
+    def prefetch(self, req, tokens, settings):
+        self.calls.append((req, len(tokens), "prepare"))
 
     def claim(self, req):
         return ("ticket", req)
@@ -240,6 +244,54 @@ def test_four_bank_miss_followed_by_chunk_reload(monkeypatch):
     assert row.load_spec.lmcache_cached_tokens == 4096 and row.save_spec.can_save
     assert len(row.token_ids) == 4300 and row.prefill_dma_num_slots == 4300
     update(s, last, ids=[[18]])
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_full_prefill_step_only_prepares_next_prefix(monkeypatch, asynchronous):
+    s = create(monkeypatch, [0, 2048], p=True, asynchronous=asynchronous)
+    c = s.falcon
+    c.can_prefetch = lambda req: req != "third"
+    for req, n in (("active", 9000), ("next", 2048), ("third", 128)):
+        s.add_request(request(req, n))
+    step = s.schedule()
+    assert c.store.api.calls == [("active", 9000, 0), ("next", 2048, "prepare")]
+    assert list(c.pool.active) == ["active"]
+    assert step.num_scheduled_tokens == {"active": 4096}
+    assert [r.req_id for r in step.kv_connector_metadata.storage.requests] == ["active"]
+    assert s.waiting.peek_request().request_id == "next"
+    update(s, step)
+    update(s, s.schedule())
+    assert len(c.store.api.calls) == 2
+    step = s.schedule()
+    assert step.num_scheduled_tokens == {"active": 808, "next": 1}
+    assert c.store.api.calls[-1] == ("next", 2048, 0)
+    assert "third" not in c.lanes
+    assert not step.kv_connector_metadata.loads
+
+
+@pytest.mark.parametrize("blocked", ["off", "paused", "bounded", "abort"])
+def test_prefill_lookahead_respects_waiting_request_lifetime(monkeypatch, blocked):
+    s = create(monkeypatch, [0], p=True)
+    s.add_request(request("active", 13000))
+    update(s, s.schedule())
+    r = request("next", 1024)
+    s.add_request(r)
+    if blocked != "off":
+        s.falcon.can_prefetch = lambda req: True
+    if blocked == "paused":
+        s.set_pause_state(PauseState.PAUSED_NEW)
+    if blocked == "bounded":
+        r.prefix_cache_hit_limit = 0
+    update(s, s.schedule())
+    api = s.falcon.store.api
+    if blocked == "abort":
+        assert api.calls[-1] == ("next", 1024, "prepare")
+        s.finish_requests("next", RequestStatus.FINISHED_ABORTED)
+        assert api.cleaned == ["next"]
+    else:
+        assert api.calls == [("active", 13000, 0)]
+    assert "next" not in s.falcon.lanes
+    assert "next" not in s.falcon.pool.active
 
 
 @pytest.mark.parametrize("aborted", [True, False])

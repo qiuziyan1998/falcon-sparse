@@ -89,6 +89,23 @@ def test_real_scheduler_connector(monkeypatch, p, async_mtp):
         connector.shutdown()
 
 
+def test_prefill_lookahead_requires_one_paired_cpu_reader():
+    from falcon_sparse.storage.falcon_kv import manifest
+
+    engine, memory = configured(p=True)
+    layout = manifest(memory, worker=False)
+    config = config_file(True)
+    config.enable_async_loading = True
+    layout.validate(config, engine)
+    config.enable_prefill_cpu_prefetch = False
+    with pytest.raises(ValueError, match="CPU prefetch"):
+        layout.validate(config, engine)
+    config.enable_prefill_cpu_prefetch = True
+    config.lookup_server_worker_ids = [0, 1]
+    with pytest.raises(ValueError, match="TP rank 0"):
+        layout.validate(config, engine)
+
+
 def test_external_discovery_and_failure_path(monkeypatch):
     from lmcache.v1.manager import LMCacheManager
 

@@ -52,6 +52,7 @@ class Controller:
     def __init__(self, store, world):
         self.store = store
         self.options = store.options
+        self.can_prefetch = getattr(store.api, "can_prefetch", None)
         self.world = world
         self.lanes: dict[str, Lane] = {}
         self.pending: dict[str, Pending] = {}
@@ -100,7 +101,7 @@ class Controller:
             lane.tokens = None
         logger.warning("Falcon retrying %s from ordinary KV (%s)", req, reason)
 
-    def _lookup(self, r, lane, local) -> Offer | None:
+    def _lookup(self, r, lane, local, lookahead) -> Offer | None:
         req = r.request_id
         if lane.terminal:
             return None
@@ -141,6 +142,9 @@ class Controller:
             lane.lookup_end = cp.end if cp else end
             lane.checkpoint = cp.capture.generation if cp else 0
             lane.tokens = r.all_token_ids[: lane.lookup_end]
+        if lookahead:
+            self.store.api.prefetch(req, lane.tokens, lane.settings)
+            return None
         found = self.store.lookup(req, lane.tokens, lane.settings, lane.checkpoint)
         if found is None:
             return None
@@ -181,13 +185,15 @@ class Controller:
         self.coord.offers[req] = offer
         return offer
 
-    def match(self, r, local):
+    def match(self, r, local, *, lookahead=False):
         req = r.request_id
+        if self.can_prefetch and not self.can_prefetch(req):
+            return None, False
         lane = self.lanes.get(req)
         if lane is None:
             lane = self.lanes[req] = Lane(request_config(r.kv_transfer_params))
         try:
-            offer = self._lookup(r, lane, local)
+            offer = self._lookup(r, lane, local, lookahead)
         except Rejected as error:
             lane.terminal = str(error)
             self.errors.append((req, lane.terminal))

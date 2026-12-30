@@ -478,7 +478,7 @@ PY
 esac
 case "$action" in
     master)
-        exec mooncake_master --rpc_address="$master_ip" --rpc_port=58888 \
+        exec mooncake_master --rpc_address="$master_ip" --rpc_port=58888 --default_kv_lease_ttl=120000 \
             --metrics_host=127.0.0.1 --metrics_port=58889 \
             --http_metadata_server_host=127.0.0.1 --http_metadata_server_port=58890 --logtostderr ;;
     proxy) proxy ;;

@@ -18,6 +18,8 @@ enable_shared_cpu_cache: true
 shared_cpu_cache_strict: true
 shared_cpu_cache_passive_writable: true
 shared_cpu_cache_numa_policy: interleave
+# Resolve the next prefix into shared CPU pages while another chunk runs.
+enable_async_loading: {{ prefill_cpu_prefetch | default(false) | bool | lower }}
 lookup_timeout_ms: 30000
 blocking_timeout_secs: 120
 experimental_sampled_layerwise_lookup: {{ sampled_lookup | default(four_repo_runtime | default(false)) | bool | lower }}

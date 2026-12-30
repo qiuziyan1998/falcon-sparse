@@ -186,6 +186,21 @@ layout. Compare with `-e prefill_query_parallel=false` when rendering a stopped
 deployment, or run the operator and communication comparison with
 `torchrun --standalone --nproc-per-node=4 tools/benchmark_prefill_exchange.py`.
 
+To overlap a waiting request's prefix read with a full prefill step, render
+with `-e prefill_cpu_prefetch=true` after updating both Falcon packages.
+This is opt-in. One pending or ready prefix per P instance uses the existing
+shared CPU budget. TP rank 0 checks both page groups and prepares them before
+admission. HBM allocation and four-bank loads still happen at scheduling
+and execution time. Ordinary matches can join the current batch. A lone
+request has no preceding step to overlap. The persistent direct-HBM layout
+checks the contiguous prefix of complete page pairs even with sampled lookup.
+
+The managed Mooncake master uses a 120-second read lease
+(`--default_kv_lease_ttl=120000`). Apply the same value separately if the
+master is managed elsewhere. It takes effect at master startup. Longer
+leases can delay eviction, so monitor store occupancy and failed writes.
+The 30-second metadata lookup deadline is independent of payload transfer.
+
 For an A/B run with the earlier four-repository runtime settings, render
 with `-e four_repo_runtime=true`. This restores the original CPU affinity
 and ten OpenMP threads, expandable NPU allocations, Ascend aggregation and

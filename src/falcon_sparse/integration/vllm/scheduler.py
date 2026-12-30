@@ -4,6 +4,7 @@
 
 from vllm.outputs import RequestError
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.request import RequestStatus
@@ -78,9 +79,31 @@ class FalconScheduler:
         return results
 
 
-class PrefillScheduler(FalconScheduler, Scheduler):
+class _PrefillScheduler(FalconScheduler):
+    def _build_kv_connector_meta(self, connector, scheduler_output):
+        # V2 stops visiting waiting requests once a chunk fills the step.
+        # Prepare only the next CPU prefix, leaving its queue and HBM untouched.
+        if (
+            self.falcon.can_prefetch
+            and self.waiting
+            and self.pause_state == PauseState.UNPAUSED
+            and scheduler_output.total_num_scheduled_tokens == self.max_num_scheduled_tokens
+            and not scheduler_output.preempted_req_ids
+        ):
+            r = self.waiting.peek_request()
+            if (
+                r.status == RequestStatus.WAITING
+                and not r.resumable
+                and not r.skip_reading_external_kv
+                and r.request_id not in self.falcon.lanes
+            ):
+                self.falcon.match(r, 0, lookahead=True)
+        return super()._build_kv_connector_meta(connector, scheduler_output)
+
+
+class PrefillScheduler(_PrefillScheduler, Scheduler):
     pass
 
 
-class AsyncPrefillScheduler(FalconScheduler, AsyncScheduler):
+class AsyncPrefillScheduler(_PrefillScheduler, AsyncScheduler):
     pass

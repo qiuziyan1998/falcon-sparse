@@ -1,3 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the Falcon Sparse project
-"""Engine-local scheduler and rank-local worker state."""
+"""Small runtime helpers shared by Falcon Sparse integrations."""
+
+from .dma_submit import BankDmaSubmitter
+
+__all__ = ["BankDmaSubmitter"]
